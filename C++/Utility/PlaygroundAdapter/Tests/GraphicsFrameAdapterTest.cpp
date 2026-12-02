@@ -48,7 +48,7 @@ public:
     [[nodiscard]] static GraphicsAllocation* create(
         const std::size_t capacityBytes,
         const std::uint64_t domainId,
-        std::atomic<std::size_t>* const liveCount) noexcept
+        std::shared_ptr<std::atomic<std::size_t>> liveCount) noexcept
     {
         auto* rawBuffer = new (std::nothrow) std::byte[capacityBytes + 64U];
         if (!rawBuffer) return nullptr;
@@ -57,7 +57,7 @@ public:
         // Fresh storage is poisoned so a test can tell zero-filled bytes from untouched ones.
         std::memset(aligned, 0xAB, capacityBytes);
         auto* alloc = new (std::nothrow) TrackedManagedAllocation(
-            rawBuffer, aligned, capacityBytes, domainId, liveCount);
+            rawBuffer, aligned, capacityBytes, domainId, std::move(liveCount));
         if (!alloc) delete[] rawBuffer;
         return alloc;
     }
@@ -78,17 +78,17 @@ private:
         std::byte* alignedBase,
         std::size_t capacityBytes,
         std::uint64_t domainId,
-        std::atomic<std::size_t>* liveCount) noexcept
+        std::shared_ptr<std::atomic<std::size_t>> liveCount) noexcept
         : GraphicsAllocation(alignedBase, capacityBytes, GraphicsAllocationOrigin::Managed, 1U,
                              GraphicsAllocationState::Writable, domainId)
         , _buffer(rawBuffer)
-        , _liveCount(liveCount)
+        , _liveCount(std::move(liveCount))
     {
         if (_liveCount) _liveCount->fetch_add(1U, std::memory_order_relaxed);
     }
 
     std::unique_ptr<std::byte[]> _buffer;
-    std::atomic<std::size_t>* _liveCount = nullptr;
+    std::shared_ptr<std::atomic<std::size_t>> _liveCount;
 };
 
 class TrackedFrameAllocator final : public GraphicsFrameAllocator
@@ -152,11 +152,15 @@ public:
     std::atomic<std::size_t> reserveCalls{0};
     std::atomic<std::size_t> requestedBytes{0};
     std::atomic<std::size_t> usedBytes{0};
-    std::atomic<std::size_t> liveAllocations{0};
     GraphicsFrameError nextError = GraphicsFrameError::None;
     std::size_t budgetDelta = 0; // Subtracted from allocated limit to test reserve overflow.
     const std::byte* lastBackingBase = nullptr;
     std::function<void()> onBeginFrame;
+
+    [[nodiscard]] std::size_t liveAllocations() const noexcept
+    {
+        return _liveAllocations->load(std::memory_order_relaxed);
+    }
 
     GraphicsResult<GraphicsFrameContext> beginFrame(const std::size_t sampleBytes) noexcept override
     {
@@ -171,7 +175,7 @@ public:
             return GraphicsFrameError::InvalidInput;
         }
         const std::size_t limit = sampleBytes > budgetDelta ? sampleBytes - budgetDelta : 0U;
-        auto* rawAlloc = TrackedManagedAllocation::create(limit, kDomainId, &liveAllocations);
+        auto* rawAlloc = TrackedManagedAllocation::create(limit, kDomainId, _liveAllocations);
         if (!rawAlloc) return GraphicsFrameError::Allocation;
         auto backing = GraphicsAllocationRef::adoptNew(rawAlloc);
         lastBackingBase = backing->base();
@@ -179,6 +183,9 @@ public:
             std::move(backing), limit, kDomainId, &reserveCalls, &usedBytes);
         return GraphicsFrameContext(std::move(allocator));
     }
+
+private:
+    std::shared_ptr<std::atomic<std::size_t>> _liveAllocations = std::make_shared<std::atomic<std::size_t>>(0U);
 };
 
 } // namespace
@@ -842,7 +849,7 @@ int main()
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
         assert(storageError == err);
         assert(imageRejection.reason == GraphicsImageFailure::StorageRefused);
-        assert(refusing.liveAllocations == 0U);
+        assert(refusing.liveAllocations() == 0U);
     }
 
     {
@@ -867,7 +874,7 @@ int main()
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
         assert(storageError == GraphicsFrameError::ClassRefused);
         assert(rejection.reason == Rejection::StorageRefused);
-        assert(refusing.liveAllocations == 0U);
+        assert(refusing.liveAllocations() == 0U);
     }
 
     {
@@ -1157,7 +1164,7 @@ int main()
         assert(rejection.reason == Rejection::StorageRefused);
         assert(rejection.part == 1U && rejection.requestedStorageBytes > 0U);
         assert(!rejection.rangeRetained);
-        assert(refusing.liveAllocations == 0U);
+        assert(refusing.liveAllocations() == 0U);
     }
 
     // Image + range across all four codecs share one builder/allocation with exact planned footprint.
@@ -1166,22 +1173,25 @@ int main()
         allRequest.components = GraphicsFrameComponent::All;
         allRequest.includeRangeAuxiliaryChannels = true;
 
-        const auto checkImagePlusRange = [&](GoPxLSdk::GoDataSet& dataSet) {
+        const auto checkImagePlusRange = [&](GoPxLSdk::GoDataSet& dataSet, auto&& verify) {
             TrackedContextSource storage;
-            GocatorImageRejection imageRejection;
-            const auto converted = adapter.convertFrameWithRejection(
-                dataSet, allRequest, storage, rejection, &imageRejection);
-            assert(converted && converted->images().size() == 1U && converted->ranges().size() == 1U);
-            assert(storage.calls == 1U && storage.reserveCalls == 2U);
-            assert(storage.usedBytes == storage.requestedBytes);
-            const auto& planned = converted->ranges().front();
-            const auto& plannedImage = converted->images().front();
-            assert(plannedImage.payload.pixels.allocation().get()
-                == planned.payload.zValues.allocation().get());
-            assert(plannedImage.payload.pixels.allocation()->state() == GraphicsAllocationState::Published);
-            assert(rejection.reason == Rejection::None && rejection.rangeRetained && rejection.imageRetained);
-            assert(imageRejection.reason == GraphicsImageFailure::None);
-            return converted;
+            {
+                GocatorImageRejection imageRejection;
+                const auto converted = adapter.convertFrameWithRejection(
+                    dataSet, allRequest, storage, rejection, &imageRejection);
+                assert(converted && converted->images().size() == 1U && converted->ranges().size() == 1U);
+                assert(storage.calls == 1U && storage.reserveCalls == 2U);
+                assert(storage.usedBytes == storage.requestedBytes);
+                const auto& planned = converted->ranges().front();
+                const auto& plannedImage = converted->images().front();
+                assert(plannedImage.payload.pixels.allocation().get()
+                    == planned.payload.zValues.allocation().get());
+                assert(plannedImage.payload.pixels.allocation()->state() == GraphicsAllocationState::Published);
+                assert(rejection.reason == Rejection::None && rejection.rangeRetained && rejection.imageRetained);
+                assert(imageRejection.reason == GraphicsImageFailure::None);
+                verify(*converted);
+            }
+            assert(storage.liveAllocations() == 0U);
         };
 
         // 1. Image + UNIFORM_SURFACE
@@ -1198,9 +1208,10 @@ int main()
                 {1, 2, gocator_range::kNullSample, 4, gocator_range::kNullSample, 6},
                 {10, 20, 30, 40, 50, 60});
             dataSet.Add(surface);
-            const auto converted = checkImagePlusRange(dataSet);
-            assert(converted->images().front().payload.data()[3] == 255U);
-            expectCalibratedSurface(*converted, true);
+            checkImagePlusRange(dataSet, [](const GraphicsFrame& converted) {
+                assert(converted.images().front().payload.data()[3] == 255U);
+                expectCalibratedSurface(converted, true);
+            });
         }
 
         // 2. Image + SURFACE_POINT_CLOUD
@@ -1216,9 +1227,10 @@ int main()
                 {0.5, 0.25, 2.0}, {10.0, 20.0, -1.0},
                 {{2, 3, 4}, {gocator_range::kNullSample, 1, 2}});
             dataSet.Add(cloud);
-            const auto converted = checkImagePlusRange(dataSet);
-            assert(converted->images().front().payload.data()[0] == 99U);
-            expectArray(converted->ranges().front().payload.xValues, {11.0F, 0.0F}, "img+cloud X");
+            checkImagePlusRange(dataSet, [](const GraphicsFrame& converted) {
+                assert(converted.images().front().payload.data()[0] == 99U);
+                expectArray(converted.ranges().front().payload.xValues, {11.0F, 0.0F}, "img+cloud X");
+            });
         }
 
         // 3. Image + UNIFORM_PROFILE
@@ -1234,8 +1246,9 @@ int main()
                 {0.0, 0.0, 0.5}, {0.0, 0.0, -1.0},
                 {5, 7}, {10, 20});
             dataSet.Add(profile);
-            const auto converted = checkImagePlusRange(dataSet);
-            expectArray(converted->ranges().front().payload.zValues, {1.5F, 2.5F}, "img+profile Z");
+            checkImagePlusRange(dataSet, [](const GraphicsFrame& converted) {
+                expectArray(converted.ranges().front().payload.zValues, {1.5F, 2.5F}, "img+profile Z");
+            });
         }
 
         // 4. Image + PROFILE_POINT_CLOUD
@@ -1251,9 +1264,10 @@ int main()
                 {2.0, 0.0, 0.5}, {10.0, 0.0, -1.0},
                 {{1, 2}, {3, 4}});
             dataSet.Add(profile);
-            const auto converted = checkImagePlusRange(dataSet);
-            expectArray(converted->ranges().front().payload.xValues, {12.0F, 16.0F}, "img+pcloud X");
-            expectArray(converted->ranges().front().payload.yValues, {0.0F, 0.0F}, "img+pcloud Y");
+            checkImagePlusRange(dataSet, [](const GraphicsFrame& converted) {
+                expectArray(converted.ranges().front().payload.xValues, {12.0F, 16.0F}, "img+pcloud X");
+                expectArray(converted.ranges().front().payload.yValues, {0.0F, 0.0F}, "img+pcloud Y");
+            });
         }
     }
 
@@ -1300,7 +1314,7 @@ int main()
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
         assert(rejection.reason == Rejection::StorageRefused && rejection.requestedStorageBytes > 0U);
         assert(!rejection.rangeRetained && !rejection.imageRetained);
-        assert(refusing.liveAllocations == 0U);
+        assert(refusing.liveAllocations() == 0U);
     }
 
     // Tracked output bounds: if a reserve exceeds the allocated budget (simulated via budgetDelta),
@@ -1325,7 +1339,7 @@ int main()
         assert(storageError == GraphicsFrameError::Allocation);
         assert(rejection.reason == Rejection::StorageRefused);
         assert(!rejection.frameRetained && !rejection.imageRetained && !rejection.rangeRetained);
-        assert(shortBudget.liveAllocations == 0U);
+        assert(shortBudget.liveAllocations() == 0U);
     }
 
     // Cancellation during beginFrame aborts under RAII without publishing or retaining allocations.
@@ -1342,7 +1356,7 @@ int main()
             dataSet, rangeRequest, storage, rejection, nullptr, std::nullopt, &storageError, &cancelled).has_value());
         assert(storage.calls == 1U && storage.reserveCalls == 0U);
         assert(storageError == GraphicsFrameError::Disconnected);
-        assert(storage.liveAllocations == 0U);
+        assert(storage.liveAllocations() == 0U);
     }
 
     // All-valid input omits the mask, matching the previous clear-on-valid rule.
