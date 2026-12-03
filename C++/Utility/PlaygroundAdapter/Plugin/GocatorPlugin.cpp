@@ -171,6 +171,21 @@ public:
         }
     }
 
+    DeviceConnectionResult requestDeviceTargets(
+        DeviceTargetCatalogMode, IDeviceConnectionControl::TargetsCompletion completion) override
+    {
+        if (!completion) return {DeviceConnectionError::InvalidArgument, "Completion is required."};
+        std::vector<Gocator::DeviceInfo> devices;
+        {
+            std::lock_guard<std::mutex> lock(_devicesMutex);
+            devices = _devices;
+        }
+        try {
+            completion(GocatorSourceController::catalogTargets(devices));
+        } catch (...) {}
+        return {};
+    }
+
     std::unique_ptr<IDevicePluginSession> createSession(
         const QVariantMap& sessionOptions, QString* errorMessage) override
     {

@@ -34,6 +34,9 @@ public:
     using ConnectionCompletion = IDeviceConnectionControl::Completion;
     using TargetsCompletion = IDeviceConnectionControl::TargetsCompletion;
 
+    /** @brief Copies the typed target catalog of one discovered device list. */
+    static DeviceConnectionTargets catalogTargets(const std::vector<Gocator::DeviceInfo>& devices);
+
     explicit GocatorSourceController(Gocator* gocator, QObject* parent = nullptr,
                                      DeviceRangeRejectionSink rangeRejectionSink = nullptr,
                                      DeviceImageRejectionSink imageRejectionSink = nullptr);

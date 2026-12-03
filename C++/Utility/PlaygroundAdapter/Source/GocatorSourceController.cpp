@@ -110,6 +110,11 @@ void completeConnection(const Callback& callback, Value value)
 
 } // namespace
 
+DeviceConnectionTargets GocatorSourceController::catalogTargets(const std::vector<Gocator::DeviceInfo>& devices)
+{
+    return copiedTargets(devices);
+}
+
 GocatorSourceController::GocatorSourceController(Gocator* gocator, QObject* parent,
                                                  DeviceRangeRejectionSink rangeRejectionSink,
                                                  DeviceImageRejectionSink imageRejectionSink)

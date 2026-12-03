@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Implement `IDeviceRuntime::requestDeviceTargets` from the retained device discovery, so reading the sensor catalog no longer creates a Gocator session. Requires Core with the session-free catalog read in `IDeviceRuntime/8.0`.
+
 - Fix a stack use-after-return in GocatorGraphicsFrameAdapterTests where a managed test allocation outlived its local TrackedContextSource, and share the live-allocation counter safely across allocation destruction.
 
 - Stop rejecting frame data in `GocatorDataSetGraphicsFrameAdapter`: every image and range part is fitted into a valid GraphicsEngine layout and published (unknown or odd-width formats and unsupported sample item sizes as raw Mono8, short buffers zero-filled at their declared size, narrow strides and mismatched grids copied row by row, zero declared dimensions fitted to the delivered array), one bad part never removes another, only a part without bytes is absent, and every anomaly is counted in a fixed-capacity per-frame record reported through the existing range and image diagnostic sinks. A Single completes immediately with the refusal reason when the frame context refuses its frame (`ClassRefused`, `Capacity` or `ClassNotPrepared`) instead of waiting for the acquisition to end or the 30 s deadline.
