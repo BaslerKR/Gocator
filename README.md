@@ -9,7 +9,7 @@ Gocator is a C++17 acquisition and configuration facade for LMI Gocator sensors 
 - Configure scan length, scan mode, exposure, intensity, and uniform spacing.
 - Read parameter schemas and values or write individual scanner and sensor parameters through the REST resources; scanner resources include firmware-exposed motion and alignment settings.
 - Preserve schema-provided numeric precision and increments in the typed parameter descriptors consumed by the host device panel, including sub-unit spacing values.
-- Ship a widget-free Playground device package; the host's common device panel owns the session UI.
+- Ship a widget-free Playground device package whose contract-2 full-panel QML (`Utility/PlaygroundAdapter/Package/Payload/ui/DevicePanel.qml`, composed from Playground.UI) owns the session panel over the host `devicePanel` bridge; the host safety frame and native fallback panel stay host-owned.
 
 ## Requirements
 
