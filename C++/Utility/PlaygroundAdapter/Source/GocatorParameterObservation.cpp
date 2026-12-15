@@ -149,10 +149,11 @@ void GocatorSourceController::observeResource(Observation* observation,
             observation->parameters.push_back(parameter.descriptor);
             observation->resourceParameters.push_back(parameter);
         }
+        std::sort(seen.begin(), seen.end());
         const auto prefix = scopeKey(scope, {});
         for (auto& entry : _observedParameters) {
             if (entry.first.compare(0, prefix.size(), prefix) != 0 || !entry.second.present) continue;
-            if (std::find(seen.begin(), seen.end(), entry.first) != seen.end()) continue;
+            if (std::binary_search(seen.begin(), seen.end(), entry.first)) continue;
             entry.second.present = false;
         }
     }
