@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Scanner and Sensor observations now use sorted keys to detect removed parameters while preserving catalog order and independent revisions for the same path in each scope.
+
 - Remove the unused pixel-count helper and OpenMP reduction macro from the graphics adapter.
 
 - Reuse the scope key for parameter observations, remove an unused notification count accessor, and verify that removing and restoring a parameter preserves same-named parameters in other scopes.
