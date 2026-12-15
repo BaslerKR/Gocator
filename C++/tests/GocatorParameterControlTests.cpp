@@ -687,16 +687,48 @@ void GocatorParameterControlTests::resourceReadFailureIsReported()
 void GocatorParameterControlTests::removedLeafRevisionStaysMonotonic()
 {
     ResourceFake fake;
+    // Same path, distinct scope: removing Scanner/name must not invalidate Sensor/name.
+    fake.sensorSchema = fake.scannerSchema;
+    auto sensor = fake.scannerData["parameters"].toObject();
+    sensor["name"] = "sensor-0";
+    fake.sensorData = QJsonObject{{"parameters", sensor}};
+    const auto fullSchema = fake.scannerSchema;
+    std::mutex mutex;
+    std::vector<DeviceParameterChange> changes;
     GocatorSourceController controller(nullptr);
     bindResourceFake(controller, fake);
-    auto before = awaitResult<DeviceParameterInventory>(controller, [&](auto done) {
-        return controller.requestParameters(done);
-    });
-    controller._parameterWork.waitForFinished();
+    const auto inventory = [&] {
+        auto result = awaitResult<DeviceParameterInventory>(controller, [&](auto done) {
+            return controller.requestParameters(done);
+        });
+        controller._parameterWork.waitForFinished();
+        return result;
+    };
+    const auto before = inventory();
+    QCOMPARE(before.result.error, DeviceParameterError::None);
     const auto* original = find(before.parameters, "Scanner", "/parameters/name");
-    QVERIFY(original);
-    const auto revision = original->revision;
+    const auto* other = find(before.parameters, "Sensor", "/parameters/name");
+    QVERIFY(original && other && original->value && other->value);
+    QCOMPARE(std::get<std::string>(*original->value), std::string("scanner-0"));
+    QCOMPARE(std::get<std::string>(*other->value), std::string("sensor-0"));
+    const auto connection = original->target.connectionId;
+    QCOMPARE(controller.requestParameterChanges(connection, "watch", [&](DeviceParameterChange change) {
+        std::lock_guard<std::mutex> lock(mutex);
+        changes.push_back(std::move(change));
+    }).error, DeviceParameterError::None);
+    QVERIFY(QTest::qWaitFor([&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        return !changes.empty();
+    }, 3000));
 
+    const auto unchanged = inventory();
+    QCOMPARE(unchanged.result.error, DeviceParameterError::None);
+    QCOMPARE(unchanged.parameters.size(), before.parameters.size());
+    for (std::size_t i = 0; i < before.parameters.size(); ++i) {
+        QCOMPARE(unchanged.parameters[i].target.scope, before.parameters[i].target.scope);
+        QCOMPARE(unchanged.parameters[i].target.name, before.parameters[i].target.name);
+        QCOMPARE(unchanged.parameters[i].revision, before.parameters[i].revision);
+    }
     {
         std::lock_guard<std::mutex> lock(fake.mutex);
         auto properties = fake.scannerSchema["properties"].toObject();
@@ -707,29 +739,43 @@ void GocatorParameterControlTests::removedLeafRevisionStaysMonotonic()
         properties["parameters"] = parameters;
         fake.scannerSchema["properties"] = properties;
     }
-    auto removed = awaitResult<DeviceParameterInventory>(controller, [&](auto done) {
-        return controller.requestParameters(done);
-    });
-    controller._parameterWork.waitForFinished();
+    const auto removed = inventory();
+    QCOMPARE(removed.result.error, DeviceParameterError::None);
     QVERIFY(!find(removed.parameters, "Scanner", "/parameters/name"));
-
+    const auto* retained = find(removed.parameters, "Sensor", "/parameters/name");
+    QVERIFY(retained);
+    QCOMPARE(retained->revision, other->revision);
     {
         std::lock_guard<std::mutex> lock(fake.mutex);
-        auto properties = fake.scannerSchema["properties"].toObject();
-        auto parameters = properties["parameters"].toObject();
-        auto fields = parameters["properties"].toObject();
-        fields.insert("name", QJsonObject{{"type", "string"}, {"title", "Name"}, {"readOnly", true}});
-        parameters["properties"] = fields;
-        properties["parameters"] = parameters;
-        fake.scannerSchema["properties"] = properties;
+        fake.scannerSchema = fullSchema;
     }
-    auto restored = awaitResult<DeviceParameterInventory>(controller, [&](auto done) {
-        return controller.requestParameters(done);
-    });
-    controller._parameterWork.waitForFinished();
+    const auto restored = inventory();
+    QCOMPARE(restored.result.error, DeviceParameterError::None);
     const auto* again = find(restored.parameters, "Scanner", "/parameters/name");
     QVERIFY(again);
-    QVERIFY(again->revision > revision);
+    QVERIFY(again->revision > original->revision);
+    QVERIFY(QTest::qWaitFor([&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        return changes.size() >= 3;
+    }, 3000));
+    QCOMPARE(controller.releaseParameterChanges(connection, "watch", [](auto) {}).error,
+        DeviceParameterError::None);
+
+    std::lock_guard<std::mutex> lock(mutex);
+    QCOMPARE(changes.size(), std::size_t{3});
+    QCOMPARE(changes[0].kind, DeviceParameterChangeKind::Snapshot);
+    QCOMPARE(changes[1].kind, DeviceParameterChangeKind::Delta);
+    QVERIFY(changes[1].descriptors.empty());
+    QCOMPARE(changes[1].invalidated.size(), std::size_t{1});
+    QCOMPARE(changes[1].invalidated.front().scope, original->target.scope);
+    QCOMPARE(changes[1].invalidated.front().name, original->target.name);
+    QCOMPARE(changes[2].kind, DeviceParameterChangeKind::Delta);
+    QVERIFY(changes[2].invalidated.empty());
+    QCOMPARE(changes[2].descriptors.size(), std::size_t{1});
+    const auto& published = changes[2].descriptors.front();
+    QCOMPARE(published.target.scope, original->target.scope);
+    QCOMPARE(published.target.name, original->target.name);
+    QCOMPARE(published.revision, again->revision);
 }
 
 void GocatorParameterControlTests::changeQueueOverflowBecomesResyncSnapshot()

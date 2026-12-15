@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Reuse the scope key for parameter observations, remove an unused notification count accessor, and verify that removing and restoring a parameter preserves same-named parameters in other scopes.
+
 - Ship the contract-2 full-panel QML (`ui/DevicePanel.qml`) composed from Playground.UI: target picker and lifecycle glyphs, System/Scanner/Sensor scope tabs with the feature tree, declared actions, read-only observations and the counter status bar over the Host `devicePanel` bridge. Prompts, faults, failures and active operations stay in the Host safety frame; the native panel remains the fallback.
 
 - Implement `IDeviceRuntime::requestDeviceTargets` from the retained device discovery, so reading the sensor catalog no longer creates a Gocator session. Requires Core with the session-free catalog read in `IDeviceRuntime/8.0`.

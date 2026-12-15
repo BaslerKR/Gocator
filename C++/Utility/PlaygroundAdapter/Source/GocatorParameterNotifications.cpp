@@ -207,12 +207,6 @@ bool ParameterNotificationHub::active() const
     return !_watches.empty();
 }
 
-std::size_t ParameterNotificationHub::size() const
-{
-    std::lock_guard<std::mutex> lock(_mutex);
-    return _watches.size();
-}
-
 std::size_t ParameterNotificationHub::pending(const std::string& subscriptionId) const
 {
     std::lock_guard<std::mutex> lock(_mutex);

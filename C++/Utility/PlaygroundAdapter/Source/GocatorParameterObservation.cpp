@@ -176,7 +176,7 @@ void GocatorSourceController::publishDifferencesLocked(const Observation& observ
 {
     std::map<std::string, DeviceParameterDescriptor> current;
     for (const auto& descriptor : observation.parameters) {
-        current.insert_or_assign(descriptor.target.scope + '\x1f' + descriptor.target.name,
+        current.insert_or_assign(scopeKey(descriptor.target.scope, descriptor.target.name),
             descriptor);
     }
 

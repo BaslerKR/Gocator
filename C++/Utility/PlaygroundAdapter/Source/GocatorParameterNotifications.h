@@ -59,7 +59,6 @@ public:
     void setAfterPopHookForTest(std::function<void()> hook);
 
     [[nodiscard]] bool active() const;
-    [[nodiscard]] std::size_t size() const;
     /** @brief Undelivered messages retained for one subscription; zero when it is not active. */
     [[nodiscard]] std::size_t pending(const std::string& subscriptionId) const;
 
