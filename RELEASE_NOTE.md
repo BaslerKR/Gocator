@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Preserve GoPxL integer values, bounds and increments at signed 64-bit precision. Refuse writes when a numeric integer constraint is outside that range.
+
 - Remove the retired CLI's synchronous acquisition and conversion helper. Source consumers that directly include the non-installed `Internal/GocatorAcquisition.h` must migrate; the public `Gocator.h` facade and device package are unchanged.
 
 - Share the Single acquisition event path for frame delivery, storage refusal, producer completion and explicit Stop. Keep generation checks, the first refusal reason and the distinction between Stop and normal completion.

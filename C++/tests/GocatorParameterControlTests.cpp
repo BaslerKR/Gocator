@@ -7,7 +7,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <future>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -18,6 +20,8 @@ private slots:
     void sdkSystemWorkflow();
     void resourceTreeStructure();
     void resourceWriteUsesObservationsAndReadback();
+    void resourceIntegerDecoding_data();
+    void resourceIntegerDecoding();
     void refusedResourceWriteKeepsSdkReason();
     void preservesAcknowledgedEffectWhenReadbackFails();
     void disconnectDuringReadbackKeepsDisconnectedAndEffect();
@@ -290,6 +294,130 @@ void GocatorParameterControlTests::resourceWriteUsesObservationsAndReadback()
     QVERIFY(result.descriptor->revision > scanMode->revision);
     QCOMPARE(fake.writes.size(), std::size_t{1});
     QCOMPARE(fake.writes.front(), std::string("/parameters/scanModeSettings/scanMode=3"));
+}
+
+struct IntegerResourceCase {
+    QJsonObject constraints;
+    QJsonValue current;
+    std::optional<std::int64_t> minimum, maximum, increment, value;
+    std::vector<std::int64_t> refused;
+    std::int64_t writeValue;
+    DeviceParameterError writeError = DeviceParameterError::None;
+};
+
+Q_DECLARE_METATYPE(IntegerResourceCase)
+
+void GocatorParameterControlTests::resourceIntegerDecoding_data()
+{
+    QTest::addColumn<IntegerResourceCase>("test");
+    constexpr qint64 beyondDouble = (qint64{1} << 53) + 1;
+    constexpr auto lowest = std::numeric_limits<qint64>::min();
+    constexpr auto highest = std::numeric_limits<qint64>::max();
+    const auto exact = [](const char* name, qint64 minimum, qint64 maximum, qint64 increment,
+                          qint64 writeValue, std::vector<std::int64_t> refused) {
+        QTest::newRow(name) << IntegerResourceCase{
+            {{"minimum", minimum}, {"maximum", maximum}, {"multipleOf", increment}},
+            minimum, minimum, maximum, increment, minimum, std::move(refused), writeValue};
+    };
+    exact("odd-bounds-and-grid", beyondDouble, beyondDouble + 4, 2, beyondDouble + 4,
+        {beyondDouble - 1, beyondDouble + 1, beyondDouble + 6});
+    exact("signed-endpoints", lowest, highest, 1, highest, {});
+    exact("wide-increment", 0, qint64{1} << 54, beyondDouble, beyondDouble, {beyondDouble - 1});
+    exact("adjacent-large-values", beyondDouble - 1, beyondDouble + 1, 1, beyondDouble, {});
+
+    QTest::newRow("fractional-inputs-retain-truncation") << IntegerResourceCase{
+        {{"minimum", -5.75}, {"maximum", 9.75}, {"multipleOf", 2.75}}, 1.75,
+        -5, 9, 2, 1, {8}, 7};
+    QTest::newRow("string-value-and-non-numeric-bound") << IntegerResourceCase{
+        {{"maximum", "0"}}, QStringLiteral("9223372036854775807"),
+        {}, {}, {}, highest, {}, lowest};
+    QTest::newRow("out-of-range-value-is-unobserved") << IntegerResourceCase{
+        {}, 0x1p63, {}, {}, {}, {}, {}, 10};
+
+    using Error = DeviceParameterError;
+    QTest::newRow("out-of-range-minimum-refuses-write") << IntegerResourceCase{
+        {{"minimum", -0x1p64}}, 1, {}, {}, {}, 1, {}, 10, Error::BackendFailure};
+    QTest::newRow("out-of-range-maximum-refuses-write") << IntegerResourceCase{
+        {{"maximum", 0x1p63}}, 1, {}, {}, {}, 1, {}, 10, Error::BackendFailure};
+    QTest::newRow("out-of-range-increment-refuses-write") << IntegerResourceCase{
+        {{"multipleOf", 0x1p63}}, 1, {}, {}, {}, 1, {}, 10, Error::BackendFailure};
+}
+
+void GocatorParameterControlTests::resourceIntegerDecoding()
+{
+    QFETCH(IntegerResourceCase, test);
+    using Error = DeviceParameterError;
+    using Effect = DeviceParameterEffect;
+
+    auto schema = test.constraints;
+    schema.insert("type", "integer");
+    ResourceFake fake;
+    fake.scannerSchema = QJsonObject{{"properties", QJsonObject{{"position", schema}}}};
+    fake.scannerData = QJsonObject{{"position", test.current}};
+    fake.afterWrite = [&fake](const std::string& path, const std::string& value) {
+        if (path == "/position")
+            fake.scannerData["position"] = QJsonValue(std::stoll(value));
+    };
+    GocatorSourceController controller(nullptr);
+    bindResourceFake(controller, fake);
+
+    const auto inventory = awaitResult<DeviceParameterInventory>(controller, [&](auto done) {
+        return controller.requestParameters(done);
+    });
+    controller._parameterWork.waitForFinished();
+    QCOMPARE(inventory.result.error, Error::None);
+    const auto* parameter = find(inventory.parameters, "Scanner", "/position");
+    QVERIFY(parameter);
+    QCOMPARE(parameter->kind, DeviceParameterKind::Integer);
+    QCOMPARE(parameter->integerMinimum, test.minimum);
+    QCOMPARE(parameter->integerMaximum, test.maximum);
+    QCOMPARE(parameter->integerIncrement, test.increment);
+    const auto integerValue = [](const DeviceParameterDescriptor& observed)
+        -> std::optional<std::int64_t> {
+        if (!observed.value) return {};
+        return std::get<std::int64_t>(*observed.value);
+    };
+    QCOMPARE(integerValue(*parameter), test.value);
+
+    const auto readback = awaitResult<DeviceParameterResult>(controller, [&](auto done) {
+        return controller.requestReadParameter(parameter->target, done);
+    });
+    controller._parameterWork.waitForFinished();
+    QCOMPARE(readback.error, Error::None);
+    QVERIFY(readback.descriptor);
+    QCOMPARE(readback.descriptor->revision, parameter->revision);
+    QCOMPARE(integerValue(*readback.descriptor), test.value);
+
+    const auto write = [&](std::int64_t value) {
+        auto result = awaitResult<DeviceParameterResult>(controller, [&](auto done) {
+            return controller.requestWriteParameter(parameter->target, value, parameter->revision, done);
+        });
+        controller._parameterWork.waitForFinished();
+        return result;
+    };
+    for (const auto invalid : test.refused) {
+        const auto result = write(invalid);
+        QCOMPARE(result.error, Error::InvalidArgument);
+        QCOMPARE(result.effect, Effect::None);
+        QVERIFY(fake.writes.empty());
+    }
+
+    const auto written = write(test.writeValue);
+    if (test.writeError != Error::None) {
+        QVERIFY(fake.writes.empty());
+        QCOMPARE(written.error, test.writeError);
+        QCOMPARE(written.effect, Effect::None);
+        QVERIFY(!parameter->observationError.empty());
+        return;
+    }
+    QVERIFY(parameter->observationError.empty());
+    QCOMPARE(written.error, Error::None);
+    QCOMPARE(written.effect, Effect::Applied);
+    QCOMPARE(fake.writes.size(), std::size_t{1});
+    QCOMPARE(fake.writes.front(), "/position=" + std::to_string(test.writeValue));
+    QVERIFY(written.descriptor);
+    QCOMPARE(integerValue(*written.descriptor), std::optional<std::int64_t>(test.writeValue));
+    QVERIFY(written.descriptor->revision > parameter->revision);
 }
 
 void GocatorParameterControlTests::refusedResourceWriteKeepsSdkReason()

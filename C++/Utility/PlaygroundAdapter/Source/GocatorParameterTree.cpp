@@ -38,16 +38,30 @@ std::string unitOf(const QJsonObject& schema)
     return unit.toStdString();
 }
 
-std::optional<std::int64_t> integerBound(const QJsonObject& schema, const char* name)
+std::optional<std::int64_t> integerNumber(const QJsonValue& value)
+{
+    if (!value.isDouble()) return std::nullopt;
+    // INT64_MIN is a valid value, so distinguish it using the second default.
+    constexpr auto missing = std::numeric_limits<qint64>::min();
+    const auto number = value.toInteger(missing);
+    if (number != missing || value.toInteger() == missing) return number;
+
+    // Retain the adapter's truncation for in-range fractional numbers only.
+    constexpr double limit = 0x1p63;
+    const double fractional = value.toDouble();
+    if (!(fractional >= -limit && fractional < limit)) return std::nullopt;
+    return QJsonValue(std::trunc(fractional)).toInteger();
+}
+
+std::optional<std::int64_t> integerBound(const QJsonObject& schema, const char* name,
+    std::string& observationError)
 {
     const auto value = schema.value(QLatin1String(name));
-    if (!value.isDouble()) return std::nullopt;
-    const double number = value.toDouble();
-    if (!std::isfinite(number)) return std::nullopt;
-    if (number < static_cast<double>(std::numeric_limits<std::int64_t>::min())
-        || number > static_cast<double>(std::numeric_limits<std::int64_t>::max()))
-        return std::nullopt;
-    return static_cast<std::int64_t>(number);
+    const auto bound = integerNumber(value);
+    // A present number that cannot be represented must not remove a write constraint.
+    if (!bound && value.isDouble() && observationError.empty())
+        observationError = std::string("Integer schema constraint ") + name + " is outside the signed 64-bit range.";
+    return bound;
 }
 
 std::optional<double> numberBound(const QJsonObject& schema, const char* name)
@@ -61,7 +75,7 @@ std::optional<double> numberBound(const QJsonObject& schema, const char* name)
 
 std::optional<std::int64_t> integerValue(const QJsonValue& value)
 {
-    if (value.isDouble()) return static_cast<std::int64_t>(value.toDouble());
+    if (value.isDouble()) return integerNumber(value);
     if (!value.isString()) return std::nullopt;
     bool ok = false;
     const auto number = value.toString().toLongLong(&ok);
@@ -155,9 +169,9 @@ void addLeaf(std::vector<ResourceParameter>* parameters, const QString& path, co
     } else if (type == QStringLiteral("integer")) {
         descriptor.kind = DeviceParameterKind::Integer;
         descriptor.representation = DeviceParameterRepresentation::Number;
-        descriptor.integerMinimum = integerBound(schema, "minimum");
-        descriptor.integerMaximum = integerBound(schema, "maximum");
-        descriptor.integerIncrement = integerBound(schema, "multipleOf");
+        descriptor.integerMinimum = integerBound(schema, "minimum", descriptor.observationError);
+        descriptor.integerMaximum = integerBound(schema, "maximum", descriptor.observationError);
+        descriptor.integerIncrement = integerBound(schema, "multipleOf", descriptor.observationError);
         if (auto value = integerValue(rawValue)) descriptor.value = *value;
     } else if (type == QStringLiteral("number") || type == QStringLiteral("float")) {
         descriptor.kind = DeviceParameterKind::Float;
