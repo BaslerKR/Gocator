@@ -33,7 +33,6 @@
 namespace
 {
 #define GRAPHICSENGINE_OMP_PARALLEL_FOR _Pragma("omp parallel for")
-#define GRAPHICSENGINE_OMP_PARALLEL_FOR_REDUCTION_SUM _Pragma("omp parallel for reduction(+:validPointCount)")
 
 struct StampInfo
 {
@@ -49,16 +48,6 @@ struct StampInfo
     }
 
     return static_cast<int>(value);
-}
-
-[[nodiscard]] std::optional<std::size_t> pixelCount(const int width, const int height) noexcept
-{
-    if (width <= 0 || height <= 0)
-    {
-        return std::nullopt;
-    }
-
-    return static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
 }
 
 [[nodiscard]] std::string frameId(const GoPxLSdk::GoGdpMsg& msg, const StampInfo& stamp)
