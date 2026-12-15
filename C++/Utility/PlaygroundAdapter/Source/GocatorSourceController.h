@@ -212,6 +212,9 @@ private:
     bool beginLive();
     /** @brief Starts one acquisition run through the shared SDK seam. */
     bool beginGrab(std::size_t frames);
+    enum class SingleEvent { Delivered, StorageRefused, Ended, Stopped };
+    /** @brief Applies an event to the matching Single and wakes its worker after releasing both locks. */
+    void noteSingleEvent(SingleEvent event, std::uint64_t runGeneration = 0, std::string message = {});
     /** @brief Reports one producer frame for @p runGeneration so a matching pending single can complete. */
     void noteAcquisitionFrame(std::uint64_t runGeneration = 0);
     /** @brief Records a storage refusal message on the active single run when its generation matches. */

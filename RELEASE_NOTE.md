@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Share the Single acquisition event path for frame delivery, storage refusal, producer completion and explicit Stop. Keep generation checks, the first refusal reason and the distinction between Stop and normal completion.
+
 - Scanner and Sensor observations now use sorted keys to detect removed parameters while preserving catalog order and independent revisions for the same path in each scope.
 
 - Remove the unused pixel-count helper and OpenMP reduction macro from the graphics adapter.

@@ -295,56 +295,28 @@ bool GocatorSourceController::beginGrab(std::size_t frames) {
 }
 
 void GocatorSourceController::noteAcquisitionFrame(const std::uint64_t runGeneration) {
-    if (!_singleInFlight.load(std::memory_order_relaxed)) return;
-    std::shared_ptr<SingleRun> run;
-    {
-        std::lock_guard<std::mutex> lock(_singleMutex);
-        run = _singleRun;
-    }
-    if (!run) return;
-    {
-        std::lock_guard<std::mutex> lock(run->mutex);
-        if (runGeneration != 0 && run->generation != 0 && run->generation != runGeneration) return;
-        run->delivered = true;
-    }
-    run->condition.notify_all();
+    noteSingleEvent(SingleEvent::Delivered, runGeneration);
 }
 
 void GocatorSourceController::noteSingleStorageFailure(
     const std::uint64_t runGeneration, std::string message)
 {
-    if (!_singleInFlight.load(std::memory_order_relaxed)) return;
-    std::shared_ptr<SingleRun> run;
-    {
-        std::lock_guard<std::mutex> lock(_singleMutex);
-        run = _singleRun;
-    }
-    if (!run) return;
-    {
-        std::lock_guard<std::mutex> lock(run->mutex);
-        if (runGeneration != 0 && run->generation != 0 && run->generation != runGeneration) return;
-        if (run->failureMessage.empty()) run->failureMessage = std::move(message);
-    }
-    // A refused frame completes the Single now; it does not wait for the acquisition to end.
-    run->condition.notify_all();
+    noteSingleEvent(SingleEvent::StorageRefused, runGeneration, std::move(message));
 }
 
 void GocatorSourceController::noteAcquisitionEnded() {
-    if (!_singleInFlight.load(std::memory_order_relaxed)) return;
-    std::shared_ptr<SingleRun> run;
-    {
-        std::lock_guard<std::mutex> lock(_singleMutex);
-        run = _singleRun;
-    }
-    if (!run) return;
-    {
-        std::lock_guard<std::mutex> lock(run->mutex);
-        run->ended = true;
-    }
-    run->condition.notify_all();
+    noteSingleEvent(SingleEvent::Ended);
 }
 
 void GocatorSourceController::noteAcquisitionStopped() {
+    noteSingleEvent(SingleEvent::Stopped);
+}
+
+void GocatorSourceController::noteSingleEvent(SingleEvent event,
+    std::uint64_t runGeneration, std::string message)
+{
+    // Explicit stop must reach a pending run even during a start/stop race.
+    if (event != SingleEvent::Stopped && !_singleInFlight.load(std::memory_order_relaxed)) return;
     std::shared_ptr<SingleRun> run;
     {
         std::lock_guard<std::mutex> lock(_singleMutex);
@@ -353,7 +325,16 @@ void GocatorSourceController::noteAcquisitionStopped() {
     if (!run) return;
     {
         std::lock_guard<std::mutex> lock(run->mutex);
-        run->stopped = true;
+        // Only frame and storage callbacks carry a generation; zero is unbound.
+        if (runGeneration != 0 && run->generation != 0 && run->generation != runGeneration) return;
+        switch (event) {
+        case SingleEvent::Delivered: run->delivered = true; break;
+        case SingleEvent::StorageRefused:
+            if (run->failureMessage.empty()) run->failureMessage = std::move(message);
+            break;
+        case SingleEvent::Ended: run->ended = true; break;
+        case SingleEvent::Stopped: run->stopped = true; break;
+        }
     }
     run->condition.notify_all();
 }

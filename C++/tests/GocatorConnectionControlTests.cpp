@@ -117,6 +117,7 @@ private slots:
     void frameContextTransactionAndNoReadyCreditDrop();
     void frameContextRefusalDropsOnlyThatFrame();
     void singleCompletesPromptlyAfterStorageRefusal();
+    void singleKeepsFirstRefusalFromItsOwnRun();
     void frameAnomaliesReachTheDiagnosticSinks();
     void cancellationOrStopReleasesOpenBuilder();
     void stopAndRearmIgnoresLateCallbackFromOldRun();
@@ -1361,6 +1362,37 @@ void GocatorConnectionControlTests::frameContextRefusalDropsOnlyThatFrame()
     const auto ok = okFuture.get();
     QCOMPARE(ok.error, DeviceConnectionError::None);
     QCOMPARE(delivered.load(), std::size_t{2});
+}
+
+void GocatorConnectionControlTests::singleKeepsFirstRefusalFromItsOwnRun()
+{
+    FakeGocator fake;
+    fake.snapshot = {true, 9, "192.168.1.10", "192.168.1.10"};
+    GocatorSourceController controller(nullptr);
+    bind(controller, fake);
+
+    controller.start();
+    const auto previous = controller._activeRun->generation;
+    controller.stop();
+
+    // The grab seam runs after the new generation is bound and before the worker
+    // can complete. Neither a late frame nor a refusal from the old run counts.
+    controller._lifecycle.grab = [&controller, previous](std::size_t) {
+        const auto current = controller._activeRun->generation;
+        controller.noteAcquisitionFrame(previous);
+        controller.noteSingleStorageFailure(previous, "old refusal");
+        controller.noteSingleStorageFailure(current, "first refusal");
+        controller.noteSingleStorageFailure(current, "later refusal");
+        controller.noteAcquisitionEnded();
+        return true;
+    };
+
+    const auto result = awaitState(controller, [&](auto done) {
+        return controller.requestSingle(controller.currentConnectionId(9), done);
+    });
+    QCOMPARE(result.error, DeviceConnectionError::BackendFailure);
+    QCOMPARE(result.effect, DeviceConnectionEffect::Applied);
+    QCOMPARE(result.message, std::string("first refusal"));
 }
 
 void GocatorConnectionControlTests::singleCompletesPromptlyAfterStorageRefusal()
