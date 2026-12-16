@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Refuse synchronous stop or close from a Gocator's own grab callback before changing acquisition state. Calls from outside that callback keep their synchronous behavior.
+
 - Preserve GoPxL integer values, bounds and increments at signed 64-bit precision. Refuse writes when a numeric integer constraint is outside that range.
 
 - Remove the retired CLI's synchronous acquisition and conversion helper. Source consumers that directly include the non-installed `Internal/GocatorAcquisition.h` must migrate; the public `Gocator.h` facade and device package are unchanged.

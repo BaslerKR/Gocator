@@ -607,6 +607,32 @@ struct Gocator::Impl
         finishStop(stopped, throwOnFailure);
     }
 
+    class GrabCallbackScope final
+    {
+    public:
+        explicit GrabCallbackScope(const Impl* owner) noexcept : owner(owner), previous(active)
+        {
+            active = this;
+        }
+
+        ~GrabCallbackScope() { active = previous; }
+
+        GrabCallbackScope(const GrabCallbackScope&) = delete;
+        GrabCallbackScope& operator=(const GrabCallbackScope&) = delete;
+
+        static bool contains(const Impl* owner) noexcept
+        {
+            for (auto scope = active; scope; scope = scope->previous)
+                if (scope->owner == owner) return true;
+            return false;
+        }
+
+    private:
+        inline static thread_local const GrabCallbackScope* active = nullptr;
+        const Impl* const owner;
+        const GrabCallbackScope* const previous;
+    };
+
     void handleData(const GoPxLSdk::GoDataSet& dataSet, const std::uint64_t generation)
     {
         std::lock_guard<std::mutex> dataLock(dataMutex);
@@ -629,6 +655,7 @@ struct Gocator::Impl
                 if (!cb) continue;
                 try
                 {
+                    const GrabCallbackScope scope(this);
                     cb(dataSet, frameSeq);
                     callbackState.noteSuccess();
                 }
@@ -769,6 +796,13 @@ Gocator::ConnectionSnapshot Gocator::connectionSnapshot() const
 
 void Gocator::close(const bool throwOnFailure)
 {
+    if (Impl::GrabCallbackScope::contains(_impl.get()))
+    {
+        constexpr auto message = "Gocator::close() cannot be called from its grab callback.";
+        if (throwOnFailure) throw std::logic_error(message);
+        syslog(message, true);
+        return;
+    }
     _impl->close(throwOnFailure);
 }
 
@@ -942,6 +976,8 @@ bool Gocator::grab(size_t frames)
 
 void Gocator::stop()
 {
+    if (Impl::GrabCallbackScope::contains(_impl.get()))
+        throw std::logic_error("Gocator::stop() cannot be called from its grab callback.");
     _impl->stop(true);
 }
 

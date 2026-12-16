@@ -134,6 +134,7 @@ public:
     bool deregisterStatusCallback(CallbackId id);
     void clearStatusCallbacks();
 
+    /** @brief The dataset is borrowed for the duration of the callback. Do not destroy its Gocator here. */
     using GrabCallback = std::function<void(const GoPxLSdk::GoDataSet& dataSet, size_t frameSeq)>;
     CallbackId registerGrabCallback(GrabCallback cb);
     bool deregisterGrabCallback(CallbackId id);
@@ -152,6 +153,8 @@ public:
     bool isOpened() const;
     /** @brief Copies the connection state and generation for lifecycle consumers. */
     ConnectionSnapshot connectionSnapshot() const;
+    /** @brief Closes synchronously. From this Gocator's grab callback, rejects without changes:
+     * throws std::logic_error if throwOnFailure is true, otherwise logs and returns. */
     void close(bool throwOnFailure = false);
 
     /** @brief Serializes discovery, connect and disconnect across GUI and API surfaces. */
@@ -202,6 +205,7 @@ public:
 
     /** @brief Returns whether this call started receiving, even if a finite grab already ended. */
     bool grab(size_t frames = 0);
+    /** @brief Stops synchronously. From this Gocator's grab callback, throws std::logic_error without changes. */
     void stop();
     bool isGrabbing() const;
     /** @brief Returns live producer counters for the device statusbar. */
@@ -214,6 +218,7 @@ public:
 
 private:
     friend class GocatorConnectionControlTests;
+    friend class GocatorConnectionStateTests;
     /** @brief Test seam: holds the connection control lock while the callbacks run. */
     void holdControlForTest(const std::function<void()>& entered, const std::function<void()>& release);
     /** @brief Test seam: delivers a synthetic dataset through the production receiver. */
