@@ -6,7 +6,6 @@ set(PLAYGROUND_PLUGIN_ID "gocator")
 set(PLAYGROUND_PLUGIN_VERSION "0.3.0")
 # The standard connection lifecycle and hardware resource claims first ship in Core 0.6.6.
 # Device-runtime ABI 8.0 has not shipped yet; C1 renames the interface without a version bump.
-set(PLAYGROUND_PLUGIN_MINIMUM_CORE_VERSION "0.6.6")
 set(PLAYGROUND_PLUGIN_DISPLAY_NAME "Gocator")
 # Optional presentation metadata; consumers must export it to manifests/catalogs.
 set(PLAYGROUND_PLUGIN_SUBTITLE "LMI GoPxL")
