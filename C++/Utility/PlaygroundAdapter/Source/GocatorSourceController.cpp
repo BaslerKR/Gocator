@@ -4,7 +4,7 @@
 #include <map>
 #include <stdexcept>
 #include "engine/GraphicsFrame.h"
-#include "DeviceRuntime/Contract/SessionFrame.h"
+#include "DeviceRuntime/Contract/DeviceFrame.h"
 #include "Internal/GocatorSelection.h"
 #include "Utility/PlaygroundAdapter/GocatorGraphicsFrameStream.h"
 #include "Utility/PlaygroundAdapter/GocatorDataSetGraphicsFrameAdapter.h"
@@ -445,7 +445,7 @@ void GocatorSourceController::rebuildGraphicsStream(const std::shared_ptr<Acquis
                 return;
             }
             if (!_frameConsumer) return;
-            SessionFrame frame;
+            DeviceFrame frame;
             frame.payload = std::move(payload);
             frame.frameSeq = _frameSeq.fetch_add(1, std::memory_order_relaxed);
             _frameConsumer(std::move(frame), sourceIndex);

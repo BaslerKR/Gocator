@@ -18,7 +18,7 @@
 #include "Utility/PlaygroundAdapter/GocatorDataSetGraphicsFrameAdapter.h"
 #include "Utility/PlaygroundAdapter/Source/GocatorSourceController.h"
 #include "DeviceRuntime/Contract/FrameContextClient.h"
-#include "DeviceRuntime/Contract/SessionFrame.h"
+#include "DeviceRuntime/Contract/DeviceFrame.h"
 #include "Internal/GocatorSdkRuntime.h"
 #include "engine/GraphicsFrameContext.h"
 
@@ -570,7 +570,7 @@ void GocatorConnectionControlTests::registeredCallbacksCompleteSingle()
     GocatorSourceController controller(&gocator);
     controller.setFrameContextSource(std::make_shared<GraphicsLocalFrameContextSource>());
     std::size_t frames = 0;
-    controller.setFrameConsumer([&frames](SessionFrame&& frame, unsigned) {
+    controller.setFrameConsumer([&frames](DeviceFrame&& frame, unsigned) {
         if (frame.payload.hasImage()) ++frames;
     });
     controller._lifecycle.snapshot = [] {
@@ -1243,7 +1243,7 @@ void GocatorConnectionControlTests::frameContextTransactionAndNoReadyCreditDrop(
 
     auto source = std::make_shared<ScriptedContextSource>();
     std::atomic<std::size_t> delivered{0};
-    controller.setFrameConsumer([&delivered](SessionFrame&& frame, unsigned) {
+    controller.setFrameConsumer([&delivered](DeviceFrame&& frame, unsigned) {
         if (frame.payload.hasImage()) delivered.fetch_add(1);
     });
     controller.setFrameContextSource(source);
@@ -1294,7 +1294,7 @@ void GocatorConnectionControlTests::frameContextRefusalDropsOnlyThatFrame()
 
     auto source = std::make_shared<ScriptedContextSource>();
     std::atomic<std::size_t> delivered{0};
-    controller.setFrameConsumer([&delivered](SessionFrame&&, unsigned) { delivered.fetch_add(1); });
+    controller.setFrameConsumer([&delivered](DeviceFrame&&, unsigned) { delivered.fetch_add(1); });
     controller.setFrameContextSource(source);
 
     const std::string connectionId = controller.currentConnectionId(9);
@@ -1410,7 +1410,7 @@ void GocatorConnectionControlTests::singleCompletesPromptlyAfterStorageRefusal()
         bindSyntheticGocator(controller, grabbing);
         auto source = std::make_shared<ScriptedContextSource>();
         std::atomic<std::size_t> delivered{0};
-        controller.setFrameConsumer([&delivered](SessionFrame&&, unsigned) { delivered.fetch_add(1); });
+        controller.setFrameConsumer([&delivered](DeviceFrame&&, unsigned) { delivered.fetch_add(1); });
         controller.setFrameContextSource(source);
         source->nextError.store(refusal.error, std::memory_order_release);
 
@@ -1450,7 +1450,7 @@ void GocatorConnectionControlTests::frameAnomaliesReachTheDiagnosticSinks()
     bindSyntheticGocator(controller, grabbing);
     auto source = std::make_shared<ScriptedContextSource>();
     std::atomic<std::size_t> delivered{0};
-    controller.setFrameConsumer([&delivered](SessionFrame&& frame, unsigned) {
+    controller.setFrameConsumer([&delivered](DeviceFrame&& frame, unsigned) {
         if (frame.payload.hasImage()) delivered.fetch_add(1);
     });
     controller.setFrameContextSource(source);
@@ -1497,7 +1497,7 @@ void GocatorConnectionControlTests::cancellationOrStopReleasesOpenBuilder()
     };
 
     std::atomic<std::size_t> delivered{0};
-    controller.setFrameConsumer([&delivered](SessionFrame&&, unsigned) { delivered.fetch_add(1); });
+    controller.setFrameConsumer([&delivered](DeviceFrame&&, unsigned) { delivered.fetch_add(1); });
     controller.setFrameContextSource(source);
 
     const auto live = awaitState(controller, [&](auto done) {
@@ -1547,7 +1547,7 @@ void GocatorConnectionControlTests::stopAndRearmIgnoresLateCallbackFromOldRun()
 
     std::vector<std::uint64_t> deliveredIndices;
     std::mutex deliveredMutex;
-    controller.setFrameConsumer([&](SessionFrame&& frame, unsigned) {
+    controller.setFrameConsumer([&](DeviceFrame&& frame, unsigned) {
         std::lock_guard<std::mutex> lock(deliveredMutex);
         deliveredIndices.push_back(frame.payload.metadata().frameIndex);
     });
