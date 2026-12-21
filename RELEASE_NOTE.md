@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Deliver the frame payload and producer sequence through DeviceFrame in the device adapter. Retain an active frame callback until it returns when the consumer is cleared or replaced.
+
 - Refuse synchronous stop or close from a Gocator's own grab callback before changing acquisition state. Calls from outside that callback keep their synchronous behavior.
 
 - Preserve GoPxL integer values, bounds and increments at signed 64-bit precision. Refuse writes when a numeric integer constraint is outside that range.
