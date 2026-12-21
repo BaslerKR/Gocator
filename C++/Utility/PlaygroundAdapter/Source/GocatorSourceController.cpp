@@ -348,7 +348,9 @@ void GocatorSourceController::finishSingle(const std::shared_ptr<SingleRun>& run
 }
 
 void GocatorSourceController::setFrameConsumer(FrameConsumer consumer) {
-    _frameConsumer = std::move(consumer);
+    std::shared_ptr<const FrameConsumer> slot;
+    if (consumer) slot = std::make_shared<const FrameConsumer>(std::move(consumer));
+    std::atomic_store(&_frameConsumer, std::move(slot));
 }
 
 std::shared_ptr<GocatorSourceController::ContextSourceState>
@@ -444,11 +446,12 @@ void GocatorSourceController::rebuildGraphicsStream(const std::shared_ptr<Acquis
                 || run->cancelled.load(std::memory_order_acquire)) {
                 return;
             }
-            if (!_frameConsumer) return;
+            const auto consumer = std::atomic_load(&_frameConsumer);
+            if (!consumer) return;
             DeviceFrame frame;
             frame.payload = std::move(payload);
             frame.frameSeq = _frameSeq.fetch_add(1, std::memory_order_relaxed);
-            _frameConsumer(std::move(frame), sourceIndex);
+            (*consumer)(std::move(frame), sourceIndex);
             noteAcquisitionFrame(run->generation);
         },
         std::move(rejectedRange),

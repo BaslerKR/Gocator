@@ -7,11 +7,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -52,6 +56,81 @@ namespace {
 
 std::vector<DeviceImageRejectionObservation> imageObservations;
 std::vector<DeviceRangeRejectionObservation> rangeObservations;
+
+struct LifetimeSentinel {
+    explicit LifetimeSentinel(std::atomic<int>* ended) noexcept : ended(ended) {}
+    ~LifetimeSentinel() { ended->fetch_add(1, std::memory_order_relaxed); }
+    std::atomic<int>* ended;
+};
+
+bool waitUntil(const std::function<bool()>& ready, const std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+/**
+ * @brief Runs consumer lifetime probes through external references.
+ * @note After a reentrant clear or an overlapping replacement, the baseline destroys the
+ *       closure while it is still executing. The helper only accesses its own external state
+ *       after that point, so the probe never reads a destroyed capture.
+ */
+class CallbackLifetimeProbe {
+public:
+    enum class OldAction { ClearReentrantly, BlockUntilReleased };
+
+    void oldConsumer()
+    {
+        oldCalls.fetch_add(1, std::memory_order_relaxed);
+        if (oldAction == OldAction::ClearReentrantly) {
+            if (controller) controller->setFrameConsumer({});
+            aliveAfterReentrantClear.store(!oldSentinel.expired(), std::memory_order_release);
+            return;
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        entered = true;
+        condition.notify_all();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        if (!condition.wait_until(lock, deadline, [this] { return released; })) timedOut = true;
+    }
+
+    void newConsumer(const unsigned sourceIndex)
+    {
+        lastSourceIndex.store(sourceIndex, std::memory_order_relaxed);
+        newCalls.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    bool waitEntered(const std::chrono::milliseconds limit)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        return condition.wait_for(lock, limit, [this] { return entered; });
+    }
+
+    void release()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        released = true;
+        condition.notify_all();
+    }
+
+    OldAction oldAction = OldAction::ClearReentrantly;
+    GocatorSourceController* controller = nullptr;
+    std::weak_ptr<LifetimeSentinel> oldSentinel;
+    std::atomic<int> oldLifetimeEnds{0};
+    std::atomic<int> oldCalls{0};
+    std::atomic<int> newCalls{0};
+    std::atomic<unsigned> lastSourceIndex{0U};
+    std::atomic<bool> aliveAfterReentrantClear{false};
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool entered = false;
+    bool released = false;
+    bool timedOut = false;
+};
 
 void collectRangeObservation(const DeviceRangeRejectionObservation& observation) noexcept
 {
@@ -121,6 +200,8 @@ private slots:
     void frameAnomaliesReachTheDiagnosticSinks();
     void cancellationOrStopReleasesOpenBuilder();
     void stopAndRearmIgnoresLateCallbackFromOldRun();
+    void frameConsumerClearRetainsEnteredInvocation();
+    void frameConsumerReplacementOverlapsInFlightInvocation();
 
 private:
     static void bind(GocatorSourceController& controller, FakeGocator& fake);
@@ -1603,6 +1684,130 @@ void GocatorConnectionControlTests::stopAndRearmIgnoresLateCallbackFromOldRun()
         QCOMPARE(deliveredIndices.size(), std::size_t{1});
     }
     QCOMPARE(source->liveAllocations.load(), std::size_t{0});
+}
+
+void GocatorConnectionControlTests::frameConsumerClearRetainsEnteredInvocation()
+{
+    CallbackLifetimeProbe probe;
+    std::atomic<bool> grabbing{false};
+    Gocator gocator;
+    GocatorSourceController controller(&gocator);
+    bindSyntheticGocator(controller, grabbing);
+    auto source = std::make_shared<ScriptedContextSource>();
+    controller.setFrameContextSource(source);
+    probe.oldAction = CallbackLifetimeProbe::OldAction::ClearReentrantly;
+    probe.controller = &controller;
+    auto sentinel = std::make_shared<LifetimeSentinel>(&probe.oldLifetimeEnds);
+    probe.oldSentinel = sentinel;
+    controller.setFrameConsumer([&probe, sentinel](DeviceFrame&&, unsigned) {
+        (void)sentinel;
+        probe.oldConsumer();
+    });
+    sentinel.reset();
+    QVERIFY(!probe.oldSentinel.expired());
+
+    const auto live = awaitState(controller, [&](auto done) {
+        return controller.requestLiveStart(controller.currentConnectionId(9), done);
+    });
+    QVERIFY2(live.error == DeviceConnectionError::None, live.message.c_str());
+    gocator.notifyStatusForTest(Gocator::GrabbingStatus, true);
+
+    GoPxLSdk::GoDataSet dataSet;
+    dataSet.Add(GoGdpMsgTests::monoPixel());
+    gocator.receiveDataForTest(dataSet);
+    QCOMPARE(probe.oldCalls.load(), 1);
+    QVERIFY2(probe.aliveAfterReentrantClear.load(),
+        "A reentrant clear destroyed the entered consumer's captures before it returned.");
+    QVERIFY(probe.oldSentinel.expired());
+    QCOMPARE(probe.oldLifetimeEnds.load(), 1);
+
+    // The cleared slot delivers nothing until a replacement is installed.
+    gocator.receiveDataForTest(dataSet);
+    QCOMPARE(probe.oldCalls.load(), 1);
+    controller.setFrameConsumer([&probe](DeviceFrame&&, unsigned sourceIndex) {
+        probe.newConsumer(sourceIndex);
+    });
+    gocator.receiveDataForTest(dataSet);
+    QCOMPARE(probe.oldCalls.load(), 1);
+    QCOMPARE(probe.newCalls.load(), 1);
+    QCOMPARE(probe.lastSourceIndex.load(), 0U);
+    QCOMPARE(source->liveAllocations.load(), std::size_t{0});
+
+    // Normal stop cancellation ends delivery without destroying the consumer early.
+    controller.stop();
+    gocator.receiveDataForTest(dataSet);
+    QCOMPARE(probe.newCalls.load(), 1);
+    QVERIFY(!controller.isGrabbing());
+    gocator.notifyStatusForTest(Gocator::GrabbingStatus, false);
+}
+
+void GocatorConnectionControlTests::frameConsumerReplacementOverlapsInFlightInvocation()
+{
+    CallbackLifetimeProbe probe;
+    std::atomic<bool> grabbing{false};
+    Gocator gocator;
+    GocatorSourceController controller(&gocator);
+    bindSyntheticGocator(controller, grabbing);
+    auto source = std::make_shared<ScriptedContextSource>();
+    controller.setFrameContextSource(source);
+    probe.oldAction = CallbackLifetimeProbe::OldAction::BlockUntilReleased;
+    auto sentinel = std::make_shared<LifetimeSentinel>(&probe.oldLifetimeEnds);
+    probe.oldSentinel = sentinel;
+    controller.setFrameConsumer([&probe, sentinel](DeviceFrame&&, unsigned) {
+        (void)sentinel;
+        probe.oldConsumer();
+    });
+    sentinel.reset();
+
+    const auto live = awaitState(controller, [&](auto done) {
+        return controller.requestLiveStart(controller.currentConnectionId(9), done);
+    });
+    QVERIFY2(live.error == DeviceConnectionError::None, live.message.c_str());
+    gocator.notifyStatusForTest(Gocator::GrabbingStatus, true);
+
+    GoPxLSdk::GoDataSet dataSet;
+    dataSet.Add(GoGdpMsgTests::monoPixel());
+    std::thread inFlight([&gocator, &dataSet] {
+        gocator.receiveDataForTest(dataSet);
+    });
+    const bool entered = probe.waitEntered(std::chrono::milliseconds(5000));
+    std::atomic<bool> setterDone{false};
+    std::thread setter;
+    bool setterReturned = false;
+    bool aliveBeforeRelease = false;
+    if (entered) {
+        setter = std::thread([&controller, &probe, &setterDone] {
+            controller.setFrameConsumer([&probe](DeviceFrame&&, unsigned sourceIndex) {
+                probe.newConsumer(sourceIndex);
+            });
+            setterDone.store(true, std::memory_order_release);
+        });
+        setterReturned = waitUntil([&setterDone] {
+            return setterDone.load(std::memory_order_acquire);
+        }, std::chrono::milliseconds(2000));
+        aliveBeforeRelease = !probe.oldSentinel.expired();
+    }
+    probe.release();
+    if (setter.joinable()) setter.join();
+    if (inFlight.joinable()) inFlight.join();
+
+    QVERIFY2(entered, "The scripted dataset never entered the consumer.");
+    QVERIFY2(setterReturned, "setFrameConsumer waited for an in-flight callback.");
+    QVERIFY2(aliveBeforeRelease,
+        "Replacing the consumer destroyed the in-flight invocation's captures.");
+    QVERIFY(!probe.timedOut);
+    QCOMPARE(probe.oldCalls.load(), 1);
+    QVERIFY(probe.oldSentinel.expired());
+    QCOMPARE(probe.oldLifetimeEnds.load(), 1);
+    QCOMPARE(source->liveAllocations.load(), std::size_t{0});
+
+    gocator.receiveDataForTest(dataSet);
+    QCOMPARE(probe.oldCalls.load(), 1);
+    QCOMPARE(probe.newCalls.load(), 1);
+    QCOMPARE(probe.lastSourceIndex.load(), 0U);
+
+    controller.stop();
+    gocator.notifyStatusForTest(Gocator::GrabbingStatus, false);
 }
 
 QTEST_MAIN(GocatorConnectionControlTests)
