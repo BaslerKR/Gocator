@@ -1,6 +1,8 @@
 ## Unreleased
 
-- Publish immutable capture metadata and the matching package-scoped frame field dictionary on each Gocator `DeviceFrame`: stamp frame index and timestamp use the standard fields, while the GDP dataset identifier and controller delivery sequence use distinct vendor fields so neither is reported as a sensor frame ID or timestamp.
+- Publish immutable capture metadata and the matching package-scoped frame field dictionary on each Gocator `DeviceFrame`: stamp frame index and timestamp use the standard fields, while the GDP dataset identifier and controller delivery sequence use distinct vendor fields so neither is reported as a sensor frame ID or timestamp. `gocator.deliverySequence` is the dataset callback delivery index and still advances across a skipped dataset, while `DeviceFrame.frameSeq` counts only published frames.
+
+- Implement optional read-only `IDeviceParameterQuery/1.0` on the Gocator controller: exact live connection and case-sensitive scope/name filters over System, Scanner and Sensor observations, bounded 128-descriptor pages with read-only failures, coherent inventory revision covering changed/removed leaves and reconnect, scoped resource observation without public-inventory fallback, and no selector or acquisition side effects.
 
 - Deliver the frame payload and producer sequence through DeviceFrame in the device adapter. Retain an active frame callback until it returns when the consumer is cleared or replaced.
 

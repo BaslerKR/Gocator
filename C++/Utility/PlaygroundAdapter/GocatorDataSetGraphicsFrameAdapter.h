@@ -100,6 +100,7 @@ struct GocatorFrameCaptureFacts {
     std::optional<std::uint64_t> stampTimestampTicks;
     bool hasDatasetId = false;
     std::uint64_t datasetId = 0;
+    /** @brief Gocator dataset callback delivery sequence; advances across skipped datasets. */
     std::optional<std::uint64_t> controllerDeliverySequence;
 };
 

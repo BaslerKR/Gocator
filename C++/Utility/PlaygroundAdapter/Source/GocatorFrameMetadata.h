@@ -19,7 +19,7 @@ inline constexpr std::uint32_t gocatorFrameFieldDictionaryRevision = 2;
 inline constexpr std::string_view gocatorFrameFieldPackageId = "gocator";
 /** @brief Vendor field id for the GDP dataset identifier of the published frame. */
 inline constexpr std::uint16_t gocatorFrameFieldDatasetId = 32768;
-/** @brief Vendor field id for the Gocator controller callback delivery counter. */
+/** @brief Vendor field id for the Gocator dataset callback delivery sequence; it advances across skipped datasets. */
 inline constexpr std::uint16_t gocatorFrameFieldDeliverySequence = 32769;
 inline constexpr std::string_view gocatorFrameFieldDatasetIdName = "gocator.datasetId";
 inline constexpr std::string_view gocatorFrameFieldDeliverySequenceName = "gocator.deliverySequence";

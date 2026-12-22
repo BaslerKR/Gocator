@@ -1665,6 +1665,12 @@ void GocatorConnectionControlTests::frameMetadataDistinguishesCaptureFacts()
         QCOMPARE(value, std::uint64_t{1});
         QCOMPARE(frames[1].frame.payload.metadata().frameId, std::string("11"));
 
+        // A skipped dataset still advances the Gocator callback delivery counter, while the
+        // controller frameSeq counts only frames published to the consumer.
+        GoPxLSdk::GoDataSet skipped;
+        gocator.receiveDataForTest(skipped);
+        QCOMPARE(frames.size(), std::size_t{2});
+
         // Present zero values stay present rather than being treated as missing.
         GoPxLSdk::GoDataSet zero;
         zero.Add(GoGdpMsgTests::stamp(0, 0));
@@ -1681,7 +1687,7 @@ void GocatorConnectionControlTests::frameMetadataDistinguishesCaptureFacts()
         QVERIFY(reader.readUInt64("gocator.datasetId", &value));
         QCOMPARE(value, std::uint64_t{0});
         QVERIFY(reader.readUInt64("gocator.deliverySequence", &value));
-        QCOMPARE(value, std::uint64_t{2});
+        QCOMPARE(value, std::uint64_t{3});
 
         retained = std::move(frames.front().frame);
         controller.stop();

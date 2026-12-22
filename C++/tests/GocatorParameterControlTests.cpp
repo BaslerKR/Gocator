@@ -2,15 +2,19 @@
 #include "Utility/PlaygroundAdapter/Source/GocatorSourceController.h"
 #include "Utility/PlaygroundAdapter/Source/GocatorParameterNotifications.h"
 #include "Utility/PlaygroundAdapter/GocatorDataSetGraphicsFrameAdapter.h"
+#include "DeviceRuntime/Contract/DeviceCapabilityCatalog.h"
+#include "DeviceRuntime/Contract/DeviceParameterQuery.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <atomic>
 #include <future>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 class GocatorParameterControlTests : public QObject {
@@ -37,6 +41,13 @@ private slots:
     void changeQueueOverflowBecomesResyncSnapshot();
     void deliveryKeepsSequenceOrderAcrossThreads();
     void releaseStopsDelivery();
+    void parameterQueryCapabilityAndAdmission();
+    void parameterQueryScopedFiltersAvoidUnrelatedScans();
+    void parameterQueryPaginationAndFreshContinuation();
+    void parameterQueryStaleRevisionCoversLowAndRemovedLeaves();
+    void parameterQueryReconnectAndOffsetRefusal();
+    void parameterQueryPreservesControlAndCopiesPage();
+    void parameterQueryTeardownDrains();
 };
 
 namespace {
@@ -106,12 +117,16 @@ struct ResourceFake {
     std::vector<std::string> writes;
     bool failReads = false;
     bool failReadsAfterWrite = false;
+    int scannerReads = 0;
+    int sensorReads = 0;
     Gocator::ParameterWriteResult nextWrite{true, false, {}};
     std::function<void(const std::string&, const std::string&)> afterWrite;
 
     GocatorSourceController::ResourceSnapshot read(Gocator::ParameterTarget target)
     {
         std::lock_guard<std::mutex> lock(mutex);
+        if (target == Gocator::ParameterTarget::Scanner) ++scannerReads;
+        else ++sensorReads;
         if (failReads) throw std::runtime_error("fake resource read failure");
         const auto schema = target == Gocator::ParameterTarget::Scanner ? scannerSchema : sensorSchema;
         const auto data = target == Gocator::ParameterTarget::Scanner ? scannerData : sensorData;
@@ -132,6 +147,11 @@ struct GocatorParameterTestAccess {
                             std::size_t sequence)
     {
         controller.reportRangeRejection(evidence, sequence);
+    }
+
+    static void waitParameterWork(GocatorSourceController& controller)
+    {
+        controller._parameterWork.waitForFinished();
     }
 
     static void bind(GocatorSourceController& controller, ResourceFake& fake)
@@ -160,6 +180,60 @@ struct GocatorParameterTestAccess {
 void bindResourceFake(GocatorSourceController& controller, ResourceFake& fake)
 {
     GocatorParameterTestAccess::bind(controller, fake);
+}
+
+DeviceParameterQueryPage awaitPage(GocatorSourceController& controller,
+    DeviceParameterQueryFilter filter,
+    std::optional<DeviceParameterQueryContinuation> continuation = std::nullopt)
+{
+    auto promise = std::make_shared<std::promise<DeviceParameterQueryPage>>();
+    auto future = promise->get_future();
+    const auto admission = controller.requestParameterPage(filter, continuation,
+        [promise](DeviceParameterQueryPage page) { promise->set_value(std::move(page)); });
+    if (admission.error != DeviceParameterError::None
+        || admission.effect != DeviceParameterEffect::None || admission.descriptor) {
+        throw std::runtime_error("Unexpected query admission refusal: " + admission.message);
+    }
+    if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+        throw std::runtime_error("Missing parameter query completion");
+    auto page = future.get();
+    GocatorParameterTestAccess::waitParameterWork(controller);
+    return page;
+}
+
+void setLargeScanner(ResourceFake& fake, const int count)
+{
+    QJsonObject fields;
+    QJsonObject values;
+    for (int index = 0; index < count; ++index) {
+        const auto name = QStringLiteral("field%1").arg(index, 3, 10, QLatin1Char('0'));
+        fields.insert(name, QJsonObject{{"type", "integer"}, {"title", name}});
+        values.insert(name, index);
+    }
+    fake.scannerSchema = QJsonObject{{"type", "object"}, {"properties", QJsonObject{
+        {"parameters", QJsonObject{{"type", "object"}, {"properties", fields}}}}}};
+    fake.scannerData = QJsonObject{{"parameters", values}};
+}
+
+void setLargeScannerValue(ResourceFake& fake, const QString& name, const int value)
+{
+    auto parameters = fake.scannerData["parameters"].toObject();
+    parameters.insert(name, value);
+    fake.scannerData["parameters"] = parameters;
+}
+
+void removeLargeScannerField(ResourceFake& fake, const QString& name)
+{
+    auto properties = fake.scannerSchema["properties"].toObject();
+    auto parameters = properties["parameters"].toObject();
+    auto fields = parameters["properties"].toObject();
+    fields.remove(name);
+    parameters["properties"] = fields;
+    properties["parameters"] = parameters;
+    fake.scannerSchema["properties"] = properties;
+    auto values = fake.scannerData["parameters"].toObject();
+    values.remove(name);
+    fake.scannerData["parameters"] = values;
 }
 
 void GocatorParameterControlTests::sdkSystemWorkflow()
@@ -1093,6 +1167,528 @@ void GocatorParameterControlTests::mapsAndSamplesRangeRejections()
         QCOMPARE(observations.size(), before + 1U);
         QCOMPARE(observations.back().reason, expected);
     }
+}
+
+
+void GocatorParameterControlTests::parameterQueryCapabilityAndAdmission()
+{
+    using Error = DeviceParameterError;
+    using Effect = DeviceParameterEffect;
+    GocatorSourceController controller(nullptr);
+    auto* query = qobject_cast<IDeviceParameterQuery*>(&controller);
+    QVERIFY(query != nullptr);
+    QVERIFY(qobject_cast<IDeviceParameterControl*>(&controller) != nullptr);
+    QVERIFY(qobject_cast<IDeviceParameterBatch*>(&controller) == nullptr);
+    QVERIFY(qobject_cast<IDeviceEventSource*>(&controller) == nullptr);
+    QVERIFY(qobject_cast<IDeviceStructuredValue*>(&controller) == nullptr);
+
+    DeviceCapabilityCatalog catalog;
+    DeviceCapabilityCatalogError error;
+    QVERIFY(discoverDeviceCapabilities(nullptr, &controller, "connection", 1, {}, &catalog, &error));
+    const auto* descriptor = catalog.find(DeviceCapabilityKeys::ParameterQuery);
+    QVERIFY(descriptor != nullptr);
+    QVERIFY(descriptor->available);
+    QCOMPARE(descriptor->major, std::uint16_t{1});
+    QCOMPARE(descriptor->minor, std::uint16_t{0});
+    QCOMPARE(descriptor->dependencies.size(), std::size_t{1});
+    QCOMPARE(descriptor->dependencies.front().key,
+        std::string(DeviceCapabilityKeys::Parameters));
+    QCOMPARE(descriptor->dependencies.front().major, std::uint16_t{1});
+    QVERIFY(catalog.check(DeviceCapabilityKeys::ParameterQuery, 1).available());
+    QCOMPARE(catalog.check(DeviceCapabilityKeys::ParameterBatch, 1).status,
+        DeviceCapabilityStatus::Absent);
+    QCOMPARE(catalog.check(DeviceCapabilityKeys::Events, 1).status,
+        DeviceCapabilityStatus::Absent);
+    QCOMPARE(catalog.check(DeviceCapabilityKeys::StructuredValues, 1).status,
+        DeviceCapabilityStatus::Absent);
+
+    int completions = 0;
+    auto done = [&](DeviceParameterQueryPage) { ++completions; };
+    const auto noCompletion = controller.requestParameterPage(
+        {"id", "Scanner", ""}, std::nullopt, {});
+    QCOMPARE(noCompletion.error, Error::InvalidArgument);
+    QCOMPARE(noCompletion.effect, Effect::None);
+    QVERIFY(!noCompletion.descriptor);
+    QCOMPARE(controller.requestParameterPage({"", "Scanner", ""}, std::nullopt, done).error,
+        Error::InvalidArgument);
+    QCOMPARE(controller.requestParameterPage({"id", "", "name"}, std::nullopt, done).error,
+        Error::InvalidArgument);
+    QCOMPARE(controller.requestParameterPage(
+        {"id", "Scanner", std::string(deviceParameterQueryNameLimit + 1, 'a')},
+        std::nullopt, done).error, Error::InvalidArgument);
+    QCOMPARE(controller.requestParameterPage(
+        {"id", std::string(deviceParameterQueryScopeLimit + 1, 'a'), ""},
+        std::nullopt, done).error, Error::InvalidArgument);
+    QCOMPARE(controller.requestParameterPage({std::string("id\0x", 4), "Scanner", ""},
+        std::nullopt, done).error, Error::InvalidArgument);
+    DeviceParameterQueryContinuation continuation;
+    continuation.filter = {"id", "Scanner", ""};
+    continuation.revision = 1;
+    continuation.nextOffset = 1;
+    const auto mismatched = controller.requestParameterPage(
+        {"id", "Sensor", ""}, continuation, done);
+    QCOMPARE(mismatched.error, Error::InvalidArgument);
+    QCOMPARE(mismatched.effect, Effect::None);
+    QVERIFY(!mismatched.descriptor);
+    const auto disconnected = controller.requestParameterPage(
+        {"id", "Scanner", ""}, std::nullopt, done);
+    QCOMPARE(disconnected.error, Error::Disconnected);
+    QCOMPARE(disconnected.effect, Effect::None);
+    QVERIFY(!disconnected.descriptor);
+    QCOMPARE(completions, 0);
+}
+
+void GocatorParameterControlTests::parameterQueryScopedFiltersAvoidUnrelatedScans()
+{
+    using Error = DeviceParameterError;
+    using Effect = DeviceParameterEffect;
+    ResourceFake fake;
+    GocatorSourceController controller(nullptr);
+    bindResourceFake(controller, fake);
+    auto inventory = awaitResult<DeviceParameterInventory>(controller, [&](auto done) {
+        return controller.requestParameters(done);
+    });
+    controller._parameterWork.waitForFinished();
+    QCOMPARE(inventory.result.error, Error::None);
+    const auto connection = inventory.parameters.front().target.connectionId;
+
+    Gocator::SystemState state{3, Gocator::SystemState::Running::Ready, false};
+    int systemReads = 0;
+    controller._readSystem = [&] { ++systemReads; return state; };
+    int mutations = 0;
+    controller._lifecycle.grab = [&](std::size_t) { ++mutations; return false; };
+    controller._lifecycle.stop = [&] { ++mutations; };
+    controller._lifecycle.open = [&](const std::string&, std::string*) {
+        ++mutations;
+        return false;
+    };
+    controller._lifecycle.close = [&] { ++mutations; };
+    fake.scannerReads = 0;
+    fake.sensorReads = 0;
+
+    // A scoped query reads only its own scope, never the unrelated resource or System state.
+    auto scannerPage = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(scannerPage.result.error, Error::None);
+    QCOMPARE(scannerPage.result.effect, Effect::None);
+    QVERIFY(!scannerPage.result.descriptor);
+    QCOMPARE(scannerPage.connectionId, connection);
+    QVERIFY(scannerPage.revision > 0);
+    QCOMPARE(scannerPage.offset, std::uint64_t{0});
+    QCOMPARE(scannerPage.parameters.size(), std::size_t{5});
+    QVERIFY(!scannerPage.continuation);
+    QCOMPARE(fake.scannerReads, 1);
+    QCOMPARE(fake.sensorReads, 0);
+    QCOMPARE(systemReads, 0);
+    for (const auto& descriptor : scannerPage.parameters) {
+        QCOMPARE(descriptor.target.connectionId, connection);
+        QCOMPARE(descriptor.target.scope, std::string("Scanner"));
+        QVERIFY(descriptor.target.selectors.empty());
+    }
+
+    fake.scannerReads = 0;
+    fake.sensorReads = 0;
+    systemReads = 0;
+    auto sensorPage = awaitPage(controller, {connection, "Sensor", ""});
+    QCOMPARE(sensorPage.result.error, Error::None);
+    QCOMPARE(sensorPage.parameters.size(), std::size_t{2});
+    QCOMPARE(fake.scannerReads, 0);
+    QCOMPARE(fake.sensorReads, 1);
+    QCOMPARE(systemReads, 0);
+
+    fake.scannerReads = 0;
+    fake.sensorReads = 0;
+    systemReads = 0;
+    auto systemPage = awaitPage(controller, {connection, "System", ""});
+    QCOMPARE(systemPage.result.error, Error::None);
+    QCOMPARE(systemPage.parameters.size(), std::size_t{2});
+    QCOMPARE(fake.scannerReads, 0);
+    QCOMPARE(fake.sensorReads, 0);
+    QCOMPARE(systemReads, 1);
+    const auto systemRevision = systemPage.revision;
+
+    // Exact scope/name preserves access, units, bounds, representation and revision.
+    auto namedPage = awaitPage(controller,
+        {connection, "Scanner", "/parameters/scanModeSettings/scanLengthMm"});
+    const auto* expectedLength = find(inventory.parameters, "Scanner",
+        "/parameters/scanModeSettings/scanLengthMm");
+    QVERIFY(expectedLength);
+    QCOMPARE(namedPage.result.error, Error::None);
+    QCOMPARE(namedPage.parameters.size(), std::size_t{1});
+    const auto& named = namedPage.parameters.front();
+    QVERIFY(named.target.selectors.empty());
+    QCOMPARE(named.target.connectionId, expectedLength->target.connectionId);
+    QCOMPARE(named.target.scope, expectedLength->target.scope);
+    QCOMPARE(named.target.name, expectedLength->target.name);
+    QCOMPARE(named.revision, expectedLength->revision);
+    QCOMPARE(named.kind, expectedLength->kind);
+    QCOMPARE(named.representation, expectedLength->representation);
+    QCOMPARE(named.unit, expectedLength->unit);
+    QCOMPARE(named.displayName, expectedLength->displayName);
+    QCOMPARE(named.writable, expectedLength->writable);
+    QVERIFY(named.floatMinimum == expectedLength->floatMinimum);
+    QVERIFY(named.floatMaximum == expectedLength->floatMaximum);
+    QVERIFY(named.value == expectedLength->value);
+    QVERIFY(!namedPage.continuation);
+
+    auto namedSystem = awaitPage(controller, {connection, "System", "quickEditEnabled"});
+    const auto* expectedQuick = find(inventory.parameters, "System", "quickEditEnabled");
+    QVERIFY(expectedQuick);
+    QCOMPARE(namedSystem.result.error, Error::None);
+    QCOMPARE(namedSystem.parameters.size(), std::size_t{1});
+    QCOMPARE(namedSystem.parameters.front().target.name, expectedQuick->target.name);
+    QCOMPARE(namedSystem.parameters.front().writable, expectedQuick->writable);
+    QVERIFY(namedSystem.parameters.front().value == expectedQuick->value);
+
+    // Wrong case and wildcard text are exact filter mismatches, not prefix/pattern matching.
+    fake.scannerReads = 0;
+    fake.sensorReads = 0;
+    systemReads = 0;
+    const DeviceParameterQueryFilter emptyFilter{connection, "", ""};
+    auto allPage = awaitPage(controller, emptyFilter);
+    QCOMPARE(allPage.result.error, Error::None);
+    QCOMPARE(allPage.parameters.size(), inventory.parameters.size());
+    for (std::size_t index = 0; index < inventory.parameters.size(); ++index) {
+        QCOMPARE(allPage.parameters[index].target.scope,
+            inventory.parameters[index].target.scope);
+        QCOMPARE(allPage.parameters[index].target.name,
+            inventory.parameters[index].target.name);
+        QCOMPARE(allPage.parameters[index].revision,
+            inventory.parameters[index].revision);
+        QVERIFY(allPage.parameters[index].value == inventory.parameters[index].value);
+    }
+    QCOMPARE(fake.scannerReads, 1);
+    QCOMPARE(fake.sensorReads, 1);
+    QCOMPARE(systemReads, 1);
+
+    fake.scannerReads = 0;
+    fake.sensorReads = 0;
+    systemReads = 0;
+    const auto wrongName = awaitPage(controller,
+        {connection, "Scanner", "/parameters/scanModeSettings/scanlengthmm"});
+    QCOMPARE(wrongName.result.error, Error::None);
+    QVERIFY(wrongName.parameters.empty());
+    QVERIFY(!wrongName.continuation);
+    QVERIFY(wrongName.revision > 0);
+    QCOMPARE(fake.scannerReads, 1);
+    QCOMPARE(fake.sensorReads, 0);
+
+    const auto wildcardName = awaitPage(controller, {connection, "Scanner", "*"});
+    QCOMPARE(wildcardName.result.error, Error::None);
+    QVERIFY(wildcardName.parameters.empty());
+    QVERIFY(!wildcardName.continuation);
+
+    fake.scannerReads = 0;
+    fake.sensorReads = 0;
+    systemReads = 0;
+    const auto wrongScope = awaitPage(controller, {connection, "scanner", ""});
+    QCOMPARE(wrongScope.result.error, Error::None);
+    QVERIFY(wrongScope.parameters.empty());
+    QVERIFY(!wrongScope.continuation);
+    QVERIFY(wrongScope.revision > 0);
+    QCOMPARE(fake.scannerReads, 0);
+    QCOMPARE(fake.sensorReads, 0);
+    QCOMPARE(systemReads, 0);
+
+    const auto wildcardScope = awaitPage(controller, {connection, "Sc*", ""});
+    QCOMPARE(wildcardScope.result.error, Error::None);
+    QVERIFY(wildcardScope.parameters.empty());
+    QVERIFY(!wildcardScope.continuation);
+
+    // The coherent revision advances when System state changes.
+    state.quickEditEnabled = true;
+    auto changedSystem = awaitPage(controller, {connection, "System", ""});
+    QCOMPARE(changedSystem.result.error, Error::None);
+    QVERIFY(changedSystem.revision > systemRevision);
+    const auto* changedQuick = find(changedSystem.parameters, "System", "quickEditEnabled");
+    QVERIFY(changedQuick);
+    QVERIFY(changedQuick->revision > expectedQuick->revision);
+
+    QCOMPARE(mutations, 0);
+    QVERIFY(fake.writes.empty());
+}
+
+void GocatorParameterControlTests::parameterQueryPaginationAndFreshContinuation()
+{
+    using Error = DeviceParameterError;
+    ResourceFake fake;
+    setLargeScanner(fake, 140);
+    GocatorSourceController controller(nullptr);
+    bindResourceFake(controller, fake);
+    auto inventory = awaitResult<DeviceParameterInventory>(controller, [&](auto done) {
+        return controller.requestParameters(done);
+    });
+    controller._parameterWork.waitForFinished();
+    QCOMPARE(inventory.result.error, Error::None);
+    const auto connection = inventory.parameters.front().target.connectionId;
+    std::vector<DeviceParameterDescriptor> expected;
+    for (const auto& descriptor : inventory.parameters)
+        if (descriptor.target.scope == "Scanner") expected.push_back(descriptor);
+    QCOMPARE(expected.size(), std::size_t{140});
+    fake.scannerReads = 0;
+    fake.sensorReads = 0;
+
+    const DeviceParameterQueryFilter filter{connection, "Scanner", ""};
+    auto first = awaitPage(controller, filter);
+    QCOMPARE(first.result.error, Error::None);
+    QCOMPARE(first.result.effect, DeviceParameterEffect::None);
+    QVERIFY(!first.result.descriptor);
+    QCOMPARE(first.connectionId, connection);
+    QVERIFY(first.revision > 0);
+    QCOMPARE(first.offset, std::uint64_t{0});
+    QCOMPARE(first.parameters.size(), deviceParameterQueryPageLimit);
+    QVERIFY(first.continuation.has_value());
+    QVERIFY(first.continuation->filter == filter);
+    QCOMPARE(first.continuation->revision, first.revision);
+    QCOMPARE(first.continuation->nextOffset, std::uint64_t{128});
+    QCOMPARE(fake.scannerReads, 1);
+    QCOMPARE(fake.sensorReads, 0);
+    for (std::size_t index = 0; index < first.parameters.size(); ++index) {
+        QCOMPARE(first.parameters[index].target.scope, std::string("Scanner"));
+        QCOMPARE(first.parameters[index].target.name, expected[index].target.name);
+        QCOMPARE(first.parameters[index].revision, expected[index].revision);
+        QVERIFY(first.parameters[index].target.selectors.empty());
+    }
+
+    const auto continuation = *first.continuation;
+    auto second = awaitPage(controller, filter, continuation);
+    QCOMPARE(second.result.error, Error::None);
+    QCOMPARE(second.connectionId, connection);
+    QCOMPARE(second.revision, first.revision);
+    QCOMPARE(second.offset, std::uint64_t{128});
+    QCOMPARE(second.parameters.size(), std::size_t{12});
+    QVERIFY(!second.continuation.has_value());
+    QCOMPARE(fake.scannerReads, 2);
+    QCOMPARE(fake.sensorReads, 0);
+    for (std::size_t index = 0; index < second.parameters.size(); ++index) {
+        QCOMPARE(second.parameters[index].target.name, expected[128 + index].target.name);
+        QCOMPARE(second.parameters[index].revision, expected[128 + index].revision);
+    }
+
+    auto fresh = awaitPage(controller, filter);
+    QCOMPARE(fresh.result.error, Error::None);
+    QCOMPARE(fresh.revision, first.revision);
+    QCOMPARE(fresh.parameters.size(), deviceParameterQueryPageLimit);
+    QVERIFY(fresh.continuation.has_value());
+    QCOMPARE(fresh.continuation->nextOffset, std::uint64_t{128});
+    QCOMPARE(fake.scannerReads, 3);
+}
+
+void GocatorParameterControlTests::parameterQueryStaleRevisionCoversLowAndRemovedLeaves()
+{
+    using Error = DeviceParameterError;
+    ResourceFake fake;
+    setLargeScanner(fake, 140);
+    GocatorSourceController controller(nullptr);
+    bindResourceFake(controller, fake);
+    const auto connection = controller.currentConnectionId(3);
+
+    auto initial = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(initial.result.error, Error::None);
+    QVERIFY(initial.continuation.has_value());
+
+    // Raise one leaf to revision 5, then change another leaf once so its revision stays below
+    // that maximum. A maximum-revision heuristic would miss this inventory change.
+    for (int index = 0; index < 4; ++index) {
+        setLargeScannerValue(fake, QStringLiteral("field000"), 100 + index);
+        auto raisedPage = awaitPage(controller, {connection, "Scanner", ""});
+        QCOMPARE(raisedPage.result.error, Error::None);
+    }
+    auto raised = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(raised.result.error, Error::None);
+    QVERIFY(raised.continuation.has_value());
+    const auto* field000 = find(raised.parameters, "Scanner", "/parameters/field000");
+    QVERIFY(field000);
+    QCOMPARE(field000->revision, std::uint64_t{5});
+    const auto raisedRevision = raised.revision;
+    const auto raisedContinuation = *raised.continuation;
+
+    setLargeScannerValue(fake, QStringLiteral("field001"), 999);
+    const auto stale = awaitPage(controller, {connection, "Scanner", ""},
+        raisedContinuation);
+    QCOMPARE(stale.result.error, Error::Conflict);
+    QCOMPARE(stale.result.effect, DeviceParameterEffect::None);
+    QVERIFY(!stale.result.descriptor);
+    QCOMPARE(stale.connectionId, connection);
+    QVERIFY(stale.parameters.empty());
+    QVERIFY(!stale.continuation);
+
+    auto fresh = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(fresh.result.error, Error::None);
+    QVERIFY(fresh.revision > raisedRevision);
+    QVERIFY(fresh.continuation.has_value());
+    const auto* field001 = find(fresh.parameters, "Scanner", "/parameters/field001");
+    QVERIFY(field001);
+    QCOMPARE(field001->revision, std::uint64_t{2});
+    QVERIFY(field001->revision < field000->revision);
+    const auto freshRevision = fresh.revision;
+    const auto freshContinuation = *fresh.continuation;
+
+    // Removing a leaf also advances the coherent revision even though no retained maximum moves.
+    removeLargeScannerField(fake, QStringLiteral("field139"));
+    const auto removedStale = awaitPage(controller, {connection, "Scanner", ""},
+        freshContinuation);
+    QCOMPARE(removedStale.result.error, Error::Conflict);
+    QCOMPARE(removedStale.result.effect, DeviceParameterEffect::None);
+    QVERIFY(removedStale.parameters.empty());
+    QVERIFY(!removedStale.continuation);
+
+    auto afterRemoval = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(afterRemoval.result.error, Error::None);
+    QVERIFY(afterRemoval.revision > freshRevision);
+    QCOMPARE(afterRemoval.parameters.size(), deviceParameterQueryPageLimit);
+    QVERIFY(afterRemoval.continuation.has_value());
+    const auto absent = awaitPage(controller,
+        {connection, "Scanner", "/parameters/field139"});
+    QCOMPARE(absent.result.error, Error::None);
+    QVERIFY(absent.parameters.empty());
+    QVERIFY(!absent.continuation);
+}
+
+void GocatorParameterControlTests::parameterQueryReconnectAndOffsetRefusal()
+{
+    using Error = DeviceParameterError;
+    ResourceFake fake;
+    setLargeScanner(fake, 140);
+    GocatorSourceController controller(nullptr);
+    bindResourceFake(controller, fake);
+    const auto oldConnection = controller.currentConnectionId(3);
+
+    auto page = awaitPage(controller, {oldConnection, "Scanner", ""});
+    QCOMPARE(page.result.error, Error::None);
+    QVERIFY(page.continuation.has_value());
+    const auto oldRevision = page.revision;
+    const auto oldContinuation = *page.continuation;
+
+    DeviceParameterQueryContinuation outside = oldContinuation;
+    outside.nextOffset = 1000;
+    const auto outsidePage = awaitPage(controller, {oldConnection, "Scanner", ""}, outside);
+    QCOMPARE(outsidePage.result.error, Error::Conflict);
+    QCOMPARE(outsidePage.result.effect, DeviceParameterEffect::None);
+    QVERIFY(outsidePage.parameters.empty());
+    QVERIFY(!outsidePage.continuation);
+
+    Gocator::ConnectionSnapshot snapshot{true, 4, "10.0.0.5", "10.0.0.5"};
+    controller._lifecycle.snapshot = [snapshot] { return snapshot; };
+    fake.scannerReads = 0;
+    fake.sensorReads = 0;
+    const auto staleConnection = awaitPage(controller,
+        {oldConnection, "Scanner", ""}, oldContinuation);
+    QCOMPARE(staleConnection.result.error, Error::Conflict);
+    QCOMPARE(staleConnection.result.effect, DeviceParameterEffect::None);
+    QCOMPARE(staleConnection.connectionId, oldConnection);
+    QVERIFY(staleConnection.parameters.empty());
+    QVERIFY(!staleConnection.continuation);
+    QCOMPARE(fake.scannerReads, 0);
+    QCOMPARE(fake.sensorReads, 0);
+
+    const auto newConnection = controller.currentConnectionId(4);
+    auto fresh = awaitPage(controller, {newConnection, "Scanner", ""});
+    QCOMPARE(fresh.result.error, Error::None);
+    QCOMPARE(fresh.connectionId, newConnection);
+    QVERIFY(fresh.revision > 0);
+    QVERIFY(fresh.revision != oldRevision);
+    QCOMPARE(fresh.parameters.size(), deviceParameterQueryPageLimit);
+    QVERIFY(fresh.continuation.has_value());
+    QCOMPARE(fake.scannerReads, 1);
+    QCOMPARE(fake.sensorReads, 0);
+}
+
+void GocatorParameterControlTests::parameterQueryPreservesControlAndCopiesPage()
+{
+    using Error = DeviceParameterError;
+    using Effect = DeviceParameterEffect;
+    ResourceFake fake;
+    GocatorSourceController controller(nullptr);
+    bindResourceFake(controller, fake);
+    const auto connection = controller.currentConnectionId(3);
+
+    auto first = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(first.result.error, Error::None);
+    QVERIFY(!first.parameters.empty());
+    const auto original = first.parameters.front();
+    QVERIFY(original.target.selectors.empty());
+    first.parameters.front().target.name = "/mutated";
+    first.parameters.front().target.selectors.push_back({"Selector", std::int64_t{7}});
+    first.parameters.front().displayName = "mutated";
+    first.parameters.front().value = std::string("mutated");
+
+    auto second = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(second.result.error, Error::None);
+    const auto& copied = second.parameters.front();
+    QCOMPARE(copied.target.scope, original.target.scope);
+    QCOMPARE(copied.target.name, original.target.name);
+    QVERIFY(copied.target.selectors.empty());
+    QCOMPARE(copied.displayName, original.displayName);
+    QCOMPARE(copied.revision, original.revision);
+    QVERIFY(copied.value == original.value);
+    QVERIFY(fake.writes.empty());
+
+    fake.afterWrite = [&fake](const std::string& path, const std::string& value) {
+        if (path != "/parameters/scanModeSettings/scanMode") return;
+        auto parameters = fake.scannerData["parameters"].toObject();
+        auto settings = parameters["scanModeSettings"].toObject();
+        settings["scanMode"] = std::stoi(value);
+        parameters["scanModeSettings"] = settings;
+        fake.scannerData["parameters"] = parameters;
+    };
+    const auto* scanMode = find(second.parameters, "Scanner",
+        "/parameters/scanModeSettings/scanMode");
+    QVERIFY(scanMode);
+    auto read = awaitResult<DeviceParameterResult>(controller, [&](auto done) {
+        return controller.requestReadParameter(scanMode->target, done);
+    });
+    controller._parameterWork.waitForFinished();
+    QCOMPARE(read.error, Error::None);
+    QVERIFY(read.descriptor);
+    QCOMPARE(read.descriptor->revision, scanMode->revision);
+    auto write = awaitResult<DeviceParameterResult>(controller, [&](auto done) {
+        return controller.requestWriteParameter(scanMode->target, std::string("Surface"),
+            scanMode->revision, done);
+    });
+    controller._parameterWork.waitForFinished();
+    QCOMPARE(write.error, Error::None);
+    QCOMPARE(write.effect, Effect::Applied);
+    QCOMPARE(fake.writes.size(), std::size_t{1});
+
+    auto afterWrite = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(afterWrite.result.error, Error::None);
+    QVERIFY(afterWrite.revision > second.revision);
+    const auto* changed = find(afterWrite.parameters, "Scanner",
+        "/parameters/scanModeSettings/scanMode");
+    QVERIFY(changed);
+    QVERIFY(changed->value && std::get<std::string>(*changed->value) == "Surface");
+    QVERIFY(changed->revision > scanMode->revision);
+    QCOMPARE(fake.writes.size(), std::size_t{1});
+}
+
+void GocatorParameterControlTests::parameterQueryTeardownDrains()
+{
+    using Error = DeviceParameterError;
+    std::atomic<int> completions{0};
+    auto gate = std::make_shared<std::promise<void>>();
+    auto released = gate->get_future().share();
+    ResourceFake fake;
+    auto controller = std::make_unique<GocatorSourceController>(nullptr);
+    bindResourceFake(*controller, fake);
+    controller->_readResource = [&fake, released](Gocator::ParameterTarget target) {
+        released.wait();
+        return fake.read(target);
+    };
+    const auto connection = controller->currentConnectionId(3);
+    auto done = [&completions](DeviceParameterQueryPage) { completions.fetch_add(1); };
+    QCOMPARE(controller->requestParameterPage(
+        {connection, "Scanner", ""}, std::nullopt, done).error, Error::None);
+    int busyCallbacks = 0;
+    QCOMPARE(controller->requestParameterPage({connection, "Scanner", ""}, std::nullopt,
+        [&](DeviceParameterQueryPage) { ++busyCallbacks; }).error, Error::Busy);
+    std::thread releaseThread([gate] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        gate->set_value();
+    });
+    controller.reset();
+    releaseThread.join();
+    QCOMPARE(completions.load(), 1);
+    QCOMPARE(busyCallbacks, 0);
 }
 
 QTEST_MAIN(GocatorParameterControlTests)

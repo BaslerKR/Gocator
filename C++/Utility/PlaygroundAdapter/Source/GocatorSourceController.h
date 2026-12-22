@@ -5,6 +5,7 @@
 #include "DeviceRuntime/Contract/DeviceFrameFieldDictionary.h"
 #include "DeviceRuntime/Contract/DeviceImageDiagnostics.h"
 #include "DeviceRuntime/Contract/DeviceParameterControl.h"
+#include "DeviceRuntime/Contract/DeviceParameterQuery.h"
 #include "DeviceRuntime/Contract/FrameContextClient.h"
 #include "GocatorParameterNotifications.h"
 #include "GocatorParameterTree.h"
@@ -25,14 +26,16 @@ class GocatorGraphicsFrameStream;
 struct GocatorRangeRejection;
 struct GocatorImageRejection;
 
-class GocatorSourceController : public AbstractSourceController, public IDeviceParameterControl, public IDeviceConnectionControl,
-                                public IFrameContextClient, public IDeviceFrameFieldDictionary {
+class GocatorSourceController : public AbstractSourceController, public IDeviceParameterControl, public IDeviceParameterQuery,
+                                public IDeviceConnectionControl, public IFrameContextClient,
+                                public IDeviceFrameFieldDictionary {
     Q_OBJECT
-    Q_INTERFACES(IDeviceParameterControl IDeviceConnectionControl IFrameContextClient
+    Q_INTERFACES(IDeviceParameterControl IDeviceParameterQuery IDeviceConnectionControl IFrameContextClient
                  IDeviceFrameFieldDictionary)
 public:
     using ParameterCompletion = IDeviceParameterControl::Completion;
     using ChangeListener = IDeviceParameterControl::ChangeListener;
+    using QueryCompletion = IDeviceParameterQuery::PageCompletion;
     using ConnectionCompletion = IDeviceConnectionControl::Completion;
     using TargetsCompletion = IDeviceConnectionControl::TargetsCompletion;
 
@@ -68,6 +71,10 @@ public:
     /** @brief Stops delivery for one subscription and completes after the module drained it. */
     DeviceParameterResult releaseParameterChanges(std::string connectionId,
         std::string subscriptionId, ParameterCompletion completion) override;
+    /** @brief Copies one bounded page from the exact live connection and optional scope/name. */
+    DeviceParameterResult requestParameterPage(DeviceParameterQueryFilter filter,
+        std::optional<DeviceParameterQueryContinuation> continuation,
+        QueryCompletion completion) override;
 
     /** @brief Declares discovery, address connect and disconnect while the session exists. */
     DeviceConnectionCapabilities connectionCapabilities() const override;
@@ -131,6 +138,8 @@ private:
         std::vector<gocator::ResourceParameter> resourceParameters;
         std::optional<Gocator::SystemState> systemState;
         std::string connectionId;
+        std::uint64_t inventoryRevision = 0;
+        bool staleConnection = false;
     };
 
     // Copied control callbacks keep SDK I/O separate from contract validation.
@@ -145,14 +154,19 @@ private:
     DeviceParameterResult parameterWork(DeviceParameterTarget target,
         std::optional<DeviceParameterValue> value, std::optional<std::uint64_t> revision, ParameterCompletion completion);
     std::vector<DeviceParameterDescriptor> observeSystem(const Gocator::SystemState& state,
-        const std::string& connectionId);
+        const std::string& connectionId, bool* changed = nullptr);
     /** @brief Observes every resource scope and publishes differences under one cycle lock.
      *  @param snapshot When true, queues a complete snapshot instead of only the differences.
      */
     Observation observeAll(bool snapshot = false);
+    /** @brief Observes selected scopes under one cycle lock, stamping the coherent inventory revision. */
+    Observation observeSelection(bool includeSystem, bool includeScanner, bool includeSensor,
+        const std::string* expectedConnectionId, bool publish, bool snapshot);
     /** @brief Updates one resource scope's revision cache and appends its descriptors. */
     void observeResource(Observation* observation, Gocator::ParameterTarget target,
-        const std::string& scope, const std::string& connectionId);
+        const std::string& scope, const std::string& connectionId, bool* changed = nullptr);
+    /** @brief Advances the nonzero coherent revision under the observation lock. */
+    std::uint64_t nextInventoryRevisionLocked();
     /** @brief Builds one complete snapshot from the last observation, never calling the SDK. */
     DeviceParameterChange snapshotChange(const std::string& connectionId,
         const std::string& subscriptionId) const;
@@ -171,6 +185,7 @@ private:
     std::string _parameterIdentity;
     std::optional<Gocator::SystemState> _lastSystemState;
     std::uint64_t _parameterRevision = 0;
+    std::uint64_t _inventoryRevision = 0;
     mutable std::mutex _observationMutex;
     /** @brief Serializes one complete read cycle so observations and publications stay ordered. */
     std::mutex _observationCycleMutex;

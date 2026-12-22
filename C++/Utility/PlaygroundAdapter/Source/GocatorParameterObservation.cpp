@@ -5,6 +5,7 @@
 #include <QJsonParseError>
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -36,14 +37,25 @@ bool parseResource(const std::string& schemaText, const std::string& dataText,
 
 } // namespace
 
+std::uint64_t GocatorSourceController::nextInventoryRevisionLocked()
+{
+    if (_inventoryRevision == (std::numeric_limits<std::uint64_t>::max)())
+        _inventoryRevision = 1;
+    else
+        ++_inventoryRevision;
+    return _inventoryRevision;
+}
+
 std::vector<DeviceParameterDescriptor> GocatorSourceController::observeSystem(
-    const Gocator::SystemState& state, const std::string& connectionId)
+    const Gocator::SystemState& state, const std::string& connectionId, bool* changed)
 {
     std::lock_guard<std::mutex> lock(_observationMutex);
-    if (!_lastSystemState || _lastSystemState->connectionGeneration != state.connectionGeneration
+    const bool systemChanged = !_lastSystemState
+        || _lastSystemState->connectionGeneration != state.connectionGeneration
         || _lastSystemState->running != state.running
-        || _lastSystemState->quickEditEnabled != state.quickEditEnabled)
-        ++_parameterRevision;
+        || _lastSystemState->quickEditEnabled != state.quickEditEnabled;
+    if (systemChanged) ++_parameterRevision;
+    if (changed) *changed = systemChanged;
     _lastSystemState = state;
     auto parameters = gocator::systemParameters(state, _parameterIdentity, _parameterRevision);
     for (auto& parameter : parameters) parameter.target.connectionId = connectionId;
@@ -52,20 +64,49 @@ std::vector<DeviceParameterDescriptor> GocatorSourceController::observeSystem(
 
 GocatorSourceController::Observation GocatorSourceController::observeAll(bool snapshot)
 {
+    return observeSelection(true, true, true, nullptr, true, snapshot);
+}
+
+GocatorSourceController::Observation GocatorSourceController::observeSelection(
+    bool includeSystem, bool includeScanner, bool includeSensor,
+    const std::string* expectedConnectionId, bool publish, bool snapshot)
+{
     Observation observation;
     {
         std::lock_guard<std::mutex> cycle(_observationCycleMutex);
         if (!_systemConnected || !_systemConnected()) throw std::logic_error("Gocator is disconnected.");
 
-        const auto state = _readSystem();
-        std::uint64_t generation = state.connectionGeneration;
+        std::optional<Gocator::SystemState> systemState;
+        std::uint64_t generation = 0;
+        bool haveGeneration = false;
         if (_lifecycleAvailable && _lifecycle.snapshot) {
-            const auto snapshot = _lifecycle.snapshot();
-            if (!snapshot.opened) throw std::logic_error("Gocator is disconnected.");
-            generation = snapshot.generation;
+            const auto connection = _lifecycle.snapshot();
+            if (!connection.opened) throw std::logic_error("Gocator is disconnected.");
+            generation = connection.generation;
+            haveGeneration = true;
+        }
+        if (haveGeneration) {
+            observation.connectionId = currentConnectionId(generation);
+            if (expectedConnectionId && *expectedConnectionId != observation.connectionId) {
+                observation.staleConnection = true;
+                return observation;
+            }
+        }
+        if (!haveGeneration || includeSystem) {
+            systemState = _readSystem();
+            if (!haveGeneration) {
+                generation = systemState->connectionGeneration;
+                haveGeneration = true;
+                observation.connectionId = currentConnectionId(generation);
+                if (expectedConnectionId && *expectedConnectionId != observation.connectionId) {
+                    observation.staleConnection = true;
+                    return observation;
+                }
+            }
         }
 
-        observation.connectionId = currentConnectionId(generation);
+        bool connectionReset = false;
+        bool inventoryChanged = false;
         {
             std::lock_guard<std::mutex> lock(_observationMutex);
             if (_lastConnectionId != observation.connectionId) {
@@ -75,37 +116,56 @@ GocatorSourceController::Observation GocatorSourceController::observeAll(bool sn
                 _lastSystemState.reset();
                 _parameterRevision = 0;
                 _lastConnectionId = observation.connectionId;
+                connectionReset = true;
+                nextInventoryRevisionLocked();
             }
         }
 
-        observation.systemState = state;
-        auto system = observeSystem(state, observation.connectionId);
-        observation.parameters.insert(observation.parameters.end(), system.begin(), system.end());
-
-        observeResource(&observation, Gocator::ParameterTarget::Scanner, "Scanner",
-            observation.connectionId);
-        observeResource(&observation, Gocator::ParameterTarget::Sensor, "Sensor",
-            observation.connectionId);
+        if (includeSystem && systemState) {
+            observation.systemState = *systemState;
+            bool systemChanged = false;
+            auto system = observeSystem(*systemState, observation.connectionId, &systemChanged);
+            observation.parameters.insert(observation.parameters.end(), system.begin(), system.end());
+            inventoryChanged = inventoryChanged || systemChanged;
+        }
+        if (includeScanner) {
+            bool resourceChanged = false;
+            observeResource(&observation, Gocator::ParameterTarget::Scanner, "Scanner",
+                observation.connectionId, &resourceChanged);
+            inventoryChanged = inventoryChanged || resourceChanged;
+        }
+        if (includeSensor) {
+            bool resourceChanged = false;
+            observeResource(&observation, Gocator::ParameterTarget::Sensor, "Sensor",
+                observation.connectionId, &resourceChanged);
+            inventoryChanged = inventoryChanged || resourceChanged;
+        }
 
         {
             std::lock_guard<std::mutex> lock(_observationMutex);
-            _lastCatalog = observation.parameters;
+            if (!connectionReset && inventoryChanged) nextInventoryRevisionLocked();
+            observation.inventoryRevision = _inventoryRevision;
+            if (publish) _lastCatalog = observation.parameters;
         }
-        // Every completed observation publishes what changed since the last published catalog,
-        // even when it came from inventory, a read or a write readback. A change is therefore
-        // never consumed silently by an observation that does not deliver.
-        publishDifferencesLocked(observation);
+        if (publish) {
+            // Every completed full observation publishes what changed since the last published
+            // catalog, even when it came from inventory, a read or a write readback. A change is
+            // therefore never consumed silently by an observation that does not deliver.
+            publishDifferencesLocked(observation);
+        }
         // The initial snapshot is queued under the same cycle lock as the catalog copy, so no
         // later observation can change the catalog between the snapshot build and its push.
         if (snapshot) _notifications.publishSnapshot(observation.connectionId);
     }
-    _notifications.drain();
+    if (publish || snapshot) _notifications.drain();
     return observation;
 }
 
 void GocatorSourceController::observeResource(Observation* observation,
-    Gocator::ParameterTarget target, const std::string& scope, const std::string& connectionId)
+    Gocator::ParameterTarget target, const std::string& scope, const std::string& connectionId,
+    bool* changed)
 {
+    if (changed) *changed = false;
     if (!observation) return;
     if (!_readResource) return;
 
@@ -130,6 +190,7 @@ void GocatorSourceController::observeResource(Observation* observation,
     if (!readError.empty()) throw std::runtime_error(readError);
 
     std::vector<std::string> seen;
+    bool resourceChanged = false;
     {
         std::lock_guard<std::mutex> lock(_observationMutex);
         seen.reserve(flattened.size());
@@ -137,11 +198,14 @@ void GocatorSourceController::observeResource(Observation* observation,
             const auto key = scopeKey(scope, parameter.descriptor.target.name);
             seen.push_back(key);
             auto& cached = _observedParameters[key];
-            const bool changed = !cached.present || cached.rawValue != parameter.rawValue
+            const bool leafChanged = !cached.present || cached.rawValue != parameter.rawValue
                 || cached.writable != parameter.descriptor.writable;
             // A removed leaf keeps its last revision so a reappearance can never reuse an old
             // revision and pass an expectedRevision fence (ABA).
-            if (changed) cached.revision = cached.revision == 0 ? 1 : cached.revision + 1;
+            if (leafChanged) {
+                cached.revision = cached.revision == 0 ? 1 : cached.revision + 1;
+                resourceChanged = true;
+            }
             cached.present = true;
             cached.rawValue = parameter.rawValue;
             cached.writable = parameter.descriptor.writable;
@@ -155,8 +219,10 @@ void GocatorSourceController::observeResource(Observation* observation,
             if (entry.first.compare(0, prefix.size(), prefix) != 0 || !entry.second.present) continue;
             if (std::binary_search(seen.begin(), seen.end(), entry.first)) continue;
             entry.second.present = false;
+            resourceChanged = true;
         }
     }
+    if (changed) *changed = resourceChanged;
 }
 
 DeviceParameterChange GocatorSourceController::snapshotChange(const std::string& connectionId,

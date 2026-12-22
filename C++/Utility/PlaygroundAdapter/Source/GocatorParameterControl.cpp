@@ -15,6 +15,16 @@ DeviceParameterResult failure(Error error, std::string message)
     return {error, std::move(message), Effect::None, {}};
 }
 
+/** @brief Creates a read-only failed query page bound to the admitted connection. */
+DeviceParameterQueryPage failedQueryPage(const DeviceParameterQueryFilter& filter,
+    Error error, std::string message)
+{
+    DeviceParameterQueryPage page;
+    page.connectionId = filter.connectionId;
+    page.result = failure(error, std::move(message));
+    return page;
+}
+
 /** @brief Isolates consumer exceptions after delivering the one copied completion. */
 template<class Callback, class Value>
 void complete(const Callback& callback, Value value)
@@ -91,6 +101,92 @@ DeviceParameterResult GocatorSourceController::requestExecuteParameter(DevicePar
 {
     if (!completion) return failure(Error::InvalidArgument, "A completion is required.");
     return failure(Error::Unsupported, "The supported GoSystem controls expose no executable command or software trigger.");
+}
+
+DeviceParameterResult GocatorSourceController::requestParameterPage(DeviceParameterQueryFilter filter,
+    std::optional<DeviceParameterQueryContinuation> continuation, QueryCompletion completion)
+{
+    if (!completion) return failure(Error::InvalidArgument, "A completion is required.");
+    std::string reason;
+    if (!deviceParameterQueryRequestValid(filter, continuation, &reason))
+        return failure(Error::InvalidArgument,
+            reason.empty() ? "The parameter query is invalid." : reason);
+    return scheduleParameterWork([this, filter = std::move(filter),
+                                  continuation = std::move(continuation),
+                                  completion = std::move(completion)] {
+        DeviceParameterQueryPage page;
+        page.connectionId = filter.connectionId;
+        try {
+            const bool includeSystem = filter.scope.empty() || filter.scope == "System";
+            const bool includeScanner = filter.scope.empty() || filter.scope == "Scanner";
+            const bool includeSensor = filter.scope.empty() || filter.scope == "Sensor";
+            const auto observation = observeSelection(includeSystem, includeScanner, includeSensor,
+                &filter.connectionId, false, false);
+            if (observation.staleConnection) {
+                page = failedQueryPage(filter, Error::Conflict,
+                    "The connection generation changed; observe it again.");
+                complete(completion, std::move(page));
+                return;
+            }
+            if (observation.inventoryRevision == 0) {
+                page = failedQueryPage(filter, Error::BackendFailure,
+                    "The Gocator inventory revision is unavailable.");
+                complete(completion, std::move(page));
+                return;
+            }
+            if (continuation && continuation->revision != observation.inventoryRevision) {
+                page = failedQueryPage(filter, Error::Conflict,
+                    "The query continuation revision is stale.");
+                complete(completion, std::move(page));
+                return;
+            }
+
+            std::vector<DeviceParameterDescriptor> matches;
+            matches.reserve(observation.parameters.size());
+            for (const auto& descriptor : observation.parameters) {
+                if (!filter.scope.empty() && descriptor.target.scope != filter.scope) continue;
+                if (!filter.name.empty() && descriptor.target.name != filter.name) continue;
+                matches.push_back(descriptor);
+            }
+            const auto offset = continuation ? continuation->nextOffset : std::uint64_t(0);
+            if (offset > static_cast<std::uint64_t>(matches.size())) {
+                page = failedQueryPage(filter, Error::Conflict,
+                    "The query continuation offset is outside the inventory.");
+                complete(completion, std::move(page));
+                return;
+            }
+
+            page.result = {};
+            page.connectionId = filter.connectionId;
+            page.revision = observation.inventoryRevision;
+            page.offset = offset;
+            const auto start = static_cast<std::size_t>(offset);
+            const auto finish = std::min(matches.size(),
+                start + std::min(deviceParameterQueryPageLimit, matches.size() - start));
+            for (auto index = start; index < finish; ++index)
+                page.parameters.push_back(std::move(matches[index]));
+            const auto nextOffset = offset + static_cast<std::uint64_t>(page.parameters.size());
+            if (nextOffset < static_cast<std::uint64_t>(matches.size())) {
+                DeviceParameterQueryContinuation next;
+                next.filter = filter;
+                next.revision = observation.inventoryRevision;
+                next.nextOffset = nextOffset;
+                page.continuation = std::move(next);
+            }
+            std::string pageReason;
+            if (!deviceParameterQueryPageValid(filter, continuation, page, &pageReason)) {
+                page = failedQueryPage(filter, Error::BackendFailure,
+                    "The Gocator produced an invalid parameter query page: " + pageReason);
+            }
+        } catch (const std::logic_error& error) {
+            page = failedQueryPage(filter, Error::Disconnected, error.what());
+        } catch (const std::exception& error) {
+            page = failedQueryPage(filter, Error::BackendFailure, error.what());
+        } catch (...) {
+            page = failedQueryPage(filter, Error::BackendFailure, "Unexpected SDK failure.");
+        }
+        complete(completion, std::move(page));
+    });
 }
 
 DeviceParameterResult GocatorSourceController::parameterWork(DeviceParameterTarget target,
