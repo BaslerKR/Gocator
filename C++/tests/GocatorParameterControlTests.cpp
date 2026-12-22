@@ -44,7 +44,7 @@ private slots:
     void parameterQueryCapabilityAndAdmission();
     void parameterQueryScopedFiltersAvoidUnrelatedScans();
     void parameterQueryPaginationAndFreshContinuation();
-    void parameterQueryStaleRevisionCoversLowAndRemovedLeaves();
+    void parameterQueryValueChangeAndRemovedLeaf();
     void parameterQueryReconnectAndOffsetRefusal();
     void parameterQueryPreservesControlAndCopiesPage();
     void parameterQueryTeardownDrains();
@@ -1401,11 +1401,12 @@ void GocatorParameterControlTests::parameterQueryScopedFiltersAvoidUnrelatedScan
     QVERIFY(wildcardScope.parameters.empty());
     QVERIFY(!wildcardScope.continuation);
 
-    // The coherent revision advances when System state changes.
+    // A System value change advances only the System leaf revisions: the coherent
+    // inventory revision stays.
     state.quickEditEnabled = true;
     auto changedSystem = awaitPage(controller, {connection, "System", ""});
     QCOMPARE(changedSystem.result.error, Error::None);
-    QVERIFY(changedSystem.revision > systemRevision);
+    QCOMPARE(changedSystem.revision, systemRevision);
     const auto* changedQuick = find(changedSystem.parameters, "System", "quickEditEnabled");
     QVERIFY(changedQuick);
     QVERIFY(changedQuick->revision > expectedQuick->revision);
@@ -1480,7 +1481,7 @@ void GocatorParameterControlTests::parameterQueryPaginationAndFreshContinuation(
     QCOMPARE(fake.scannerReads, 3);
 }
 
-void GocatorParameterControlTests::parameterQueryStaleRevisionCoversLowAndRemovedLeaves()
+void GocatorParameterControlTests::parameterQueryValueChangeAndRemovedLeaf()
 {
     using Error = DeviceParameterError;
     ResourceFake fake;
@@ -1494,7 +1495,7 @@ void GocatorParameterControlTests::parameterQueryStaleRevisionCoversLowAndRemove
     QVERIFY(initial.continuation.has_value());
 
     // Raise one leaf to revision 5, then change another leaf once so its revision stays below
-    // that maximum. A maximum-revision heuristic would miss this inventory change.
+    // that maximum. That value change advances only the changed leaf's revision.
     for (int index = 0; index < 4; ++index) {
         setLargeScannerValue(fake, QStringLiteral("field000"), 100 + index);
         auto raisedPage = awaitPage(controller, {connection, "Scanner", ""});
@@ -1510,18 +1511,22 @@ void GocatorParameterControlTests::parameterQueryStaleRevisionCoversLowAndRemove
     const auto raisedContinuation = *raised.continuation;
 
     setLargeScannerValue(fake, QStringLiteral("field001"), 999);
-    const auto stale = awaitPage(controller, {connection, "Scanner", ""},
+    const auto continued = awaitPage(controller, {connection, "Scanner", ""},
         raisedContinuation);
-    QCOMPARE(stale.result.error, Error::Conflict);
-    QCOMPARE(stale.result.effect, DeviceParameterEffect::None);
-    QVERIFY(!stale.result.descriptor);
-    QCOMPARE(stale.connectionId, connection);
-    QVERIFY(stale.parameters.empty());
-    QVERIFY(!stale.continuation);
+    QCOMPARE(continued.result.error, Error::None);
+    QCOMPARE(continued.result.effect, DeviceParameterEffect::None);
+    QVERIFY(!continued.result.descriptor);
+    QCOMPARE(continued.connectionId, connection);
+    QCOMPARE(continued.revision, raisedRevision);
+    QCOMPARE(continued.offset, std::uint64_t{128});
+    QCOMPARE(continued.parameters.size(), std::size_t{12});
+    for (std::size_t index = 0; index < continued.parameters.size(); ++index)
+        QCOMPARE(continued.parameters[index].target.name,
+            QStringLiteral("/parameters/field%1").arg(128 + index, 3, 10, QLatin1Char('0')).toStdString());
 
     auto fresh = awaitPage(controller, {connection, "Scanner", ""});
     QCOMPARE(fresh.result.error, Error::None);
-    QVERIFY(fresh.revision > raisedRevision);
+    QCOMPARE(fresh.revision, raisedRevision);
     QVERIFY(fresh.continuation.has_value());
     const auto* field001 = find(fresh.parameters, "Scanner", "/parameters/field001");
     QVERIFY(field001);
@@ -1648,6 +1653,10 @@ void GocatorParameterControlTests::parameterQueryPreservesControlAndCopiesPage()
     QCOMPARE(read.error, Error::None);
     QVERIFY(read.descriptor);
     QCOMPARE(read.descriptor->revision, scanMode->revision);
+    // Baseline after the read's full observation, so the comparison below isolates
+    // the write itself.
+    auto beforeWrite = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(beforeWrite.result.error, Error::None);
     auto write = awaitResult<DeviceParameterResult>(controller, [&](auto done) {
         return controller.requestWriteParameter(scanMode->target, std::string("Surface"),
             scanMode->revision, done);
@@ -1659,7 +1668,9 @@ void GocatorParameterControlTests::parameterQueryPreservesControlAndCopiesPage()
 
     auto afterWrite = awaitPage(controller, {connection, "Scanner", ""});
     QCOMPARE(afterWrite.result.error, Error::None);
-    QVERIFY(afterWrite.revision > second.revision);
+    // The write changed only the scanMode leaf: its descriptor revision advances
+    // (asserted below) while the coherent inventory revision stays.
+    QCOMPARE(afterWrite.revision, beforeWrite.revision);
     const auto* changed = find(afterWrite.parameters, "Scanner",
         "/parameters/scanModeSettings/scanMode");
     QVERIFY(changed);
@@ -1769,15 +1780,23 @@ void GocatorParameterControlTests::parameterQueryRevisionExhaustionFailsClosed()
     };
     controller._inventoryRevision = (std::numeric_limits<std::uint64_t>::max)() - 1;
     changeScanMode(3);
-    auto atMax = awaitPage(controller, {connection, "Scanner", ""});
-    QCOMPARE(atMax.result.error, Error::None);
-    QCOMPARE(atMax.revision, (std::numeric_limits<std::uint64_t>::max)());
-    const auto* scanMode = find(atMax.parameters, "Scanner",
+    // A value-only change needs no new inventory revision, so it succeeds at the
+    // boundary revision with only the leaf revision advancing.
+    auto valueOnly = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(valueOnly.result.error, Error::None);
+    QCOMPARE(valueOnly.revision, (std::numeric_limits<std::uint64_t>::max)() - 1);
+    const auto* scanMode = find(valueOnly.parameters, "Scanner",
         "/parameters/scanModeSettings/scanMode");
     QVERIFY(scanMode);
     QVERIFY(scanMode->value && std::get<std::string>(*scanMode->value) == "Surface");
 
-    // The next change exhausts the coherent revision. It must not wrap to a reused low revision.
+    // Removing a leaf advances to the maximum revision. The next target change
+    // exhausts the coherent revision; it must not wrap to a reused low revision.
+    removeLargeScannerField(fake, QStringLiteral("mode"));
+    auto atMax = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(atMax.result.error, Error::None);
+    QCOMPARE(atMax.revision, (std::numeric_limits<std::uint64_t>::max)());
+    removeLargeScannerField(fake, QStringLiteral("name"));
     changeScanMode(2);
     auto exhausted = awaitPage(controller, {connection, "Scanner", ""});
     QCOMPARE(exhausted.result.error, Error::BackendFailure);
@@ -1863,23 +1882,27 @@ void GocatorParameterControlTests::parameterQuerySchemaOnlyChangeAdvancesRevisio
         properties["parameters"] = parameters;
         fake.scannerSchema["properties"] = properties;
     };
-    const auto expectStaleAfterSchemaChange = [&](const DeviceParameterQueryPage& before,
+    // A schema-only change advances only the leaf revision: the coherent
+    // inventory revision stays and the earlier continuation remains valid.
+    const auto expectContinuationAfterSchemaChange = [&](const DeviceParameterQueryPage& before,
         DeviceParameterQueryContinuation continuation, const QString& name,
         std::uint64_t leafRevisionBefore, DeviceParameterQueryPage* freshOut) {
         auto fresh = awaitPage(controller, filter);
         QCOMPARE(fresh.result.error, Error::None);
-        QVERIFY(fresh.revision > before.revision);
+        QCOMPARE(fresh.revision, before.revision);
         const auto* leaf = find(fresh.parameters, "Scanner",
             (QStringLiteral("/parameters/") + name).toStdString());
         QVERIFY(leaf);
         QVERIFY(leaf->revision > leafRevisionBefore);
-        const auto stale = awaitPage(controller, filter, continuation);
-        QCOMPARE(stale.result.error, Error::Conflict);
-        QCOMPARE(stale.result.effect, DeviceParameterEffect::None);
-        QVERIFY(!stale.result.descriptor);
-        QCOMPARE(stale.connectionId, connection);
-        QVERIFY(stale.parameters.empty());
-        QVERIFY(!stale.continuation);
+        const auto continued = awaitPage(controller, filter, continuation);
+        QCOMPARE(continued.result.error, Error::None);
+        QCOMPARE(continued.result.effect, DeviceParameterEffect::None);
+        QVERIFY(!continued.result.descriptor);
+        QCOMPARE(continued.connectionId, connection);
+        QCOMPARE(continued.revision, before.revision);
+        QCOMPARE(continued.offset, std::uint64_t{128});
+        QCOMPARE(continued.parameters.size(), std::size_t{12});
+        QVERIFY(!continued.continuation);
         *freshOut = std::move(fresh);
     };
 
@@ -1891,7 +1914,7 @@ void GocatorParameterControlTests::parameterQuerySchemaOnlyChangeAdvancesRevisio
         mutateField(QStringLiteral("field001"),
             QJsonObject{{"minimum", 0}, {"maximum", 200}, {"multipleOf", 1}});
         DeviceParameterQueryPage fresh;
-        expectStaleAfterSchemaChange(before, continuation,
+        expectContinuationAfterSchemaChange(before, continuation,
             QStringLiteral("field001"), leafRevision, &fresh);
         const auto* leaf = find(fresh.parameters, "Scanner", "/parameters/field001");
         QVERIFY(leaf);
@@ -1910,7 +1933,7 @@ void GocatorParameterControlTests::parameterQuerySchemaOnlyChangeAdvancesRevisio
         mutateField(QStringLiteral("field002"), QJsonObject{
             {"title", "Renamed field002"}, {"unit", "mm"}, {"description", "Renamed description"}});
         DeviceParameterQueryPage fresh;
-        expectStaleAfterSchemaChange(before, continuation,
+        expectContinuationAfterSchemaChange(before, continuation,
             QStringLiteral("field002"), leafRevision, &fresh);
         const auto* leaf = find(fresh.parameters, "Scanner", "/parameters/field002");
         QVERIFY(leaf);
@@ -1929,7 +1952,7 @@ void GocatorParameterControlTests::parameterQuerySchemaOnlyChangeAdvancesRevisio
         mutateField(QStringLiteral("field003"), QJsonObject{
             {"enum", QJsonArray{103, 3}}, {"enumText", QJsonArray{"Other", "Current"}}});
         DeviceParameterQueryPage fresh;
-        expectStaleAfterSchemaChange(before, continuation,
+        expectContinuationAfterSchemaChange(before, continuation,
             QStringLiteral("field003"), leafRevision, &fresh);
         const auto* leaf = find(fresh.parameters, "Scanner", "/parameters/field003");
         QVERIFY(leaf);
@@ -1948,7 +1971,7 @@ void GocatorParameterControlTests::parameterQuerySchemaOnlyChangeAdvancesRevisio
         mutateField(QStringLiteral("field003"), QJsonObject{
             {"enum", QJsonArray{3, 103}}, {"enumText", QJsonArray{"Current", "Other"}}});
         DeviceParameterQueryPage fresh;
-        expectStaleAfterSchemaChange(before, continuation,
+        expectContinuationAfterSchemaChange(before, continuation,
             QStringLiteral("field003"), leafRevision, &fresh);
         const auto* leaf = find(fresh.parameters, "Scanner", "/parameters/field003");
         QVERIFY(leaf);
@@ -2000,23 +2023,26 @@ void GocatorParameterControlTests::parameterQuerySensorFailureDiscardsStagedChan
     QCOMPARE(fake.sensorReads, 1);
     QVERIFY(fake.writes.empty());
 
-    // Retrying the pre-failure continuation after Sensor recovers is stale: the Scanner and
-    // System changes are re-observed and advance the coherent revision.
+    // Retrying the pre-failure continuation after Sensor recovers stays valid: the
+    // discarded Scanner and System changes are value-only, so re-observing them
+    // advances only their leaf revisions under the same coherent revision.
     {
         std::lock_guard<std::mutex> lock(fake.mutex);
         fake.failSensorReads = false;
     }
-    const auto stale = awaitPage(controller, filter, *initial.continuation);
-    QCOMPARE(stale.result.error, Error::Conflict);
-    QCOMPARE(stale.result.effect, DeviceParameterEffect::None);
-    QVERIFY(!stale.result.descriptor);
-    QCOMPARE(stale.connectionId, connection);
-    QVERIFY(stale.parameters.empty());
-    QVERIFY(!stale.continuation);
+    const auto continued = awaitPage(controller, filter, *initial.continuation);
+    QCOMPARE(continued.result.error, Error::None);
+    QCOMPARE(continued.result.effect, DeviceParameterEffect::None);
+    QVERIFY(!continued.result.descriptor);
+    QCOMPARE(continued.connectionId, connection);
+    QCOMPARE(continued.revision, initial.revision);
+    QCOMPARE(continued.offset, std::uint64_t{128});
+    QCOMPARE(continued.parameters.size(), std::size_t{16});
+    QVERIFY(!continued.continuation);
 
     auto fresh = awaitPage(controller, filter);
     QCOMPARE(fresh.result.error, Error::None);
-    QVERIFY(fresh.revision > initial.revision);
+    QCOMPARE(fresh.revision, initial.revision);
     const auto* field000 = find(fresh.parameters, "Scanner", "/parameters/field000");
     QVERIFY(field000);
     QVERIFY(field000->revision > scannerRevisionBefore);

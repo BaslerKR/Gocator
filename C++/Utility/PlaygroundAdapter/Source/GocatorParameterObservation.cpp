@@ -98,9 +98,12 @@ GocatorSourceController::StagedSystemObservation GocatorSourceController::stageS
         parameter.target.connectionId = connectionId;
         staged.order.push_back(scopeKey(parameter.target.scope, parameter.target.name));
     }
+    // The System parameters are a fixed ordered pair, so only a first observation
+    // or an order change is an inventory change. A running or quick-edit value
+    // change advances only the shared System descriptor revision.
     const auto committedOrder = _observedOrder.find("System");
-    staged.changed = systemChanged
-        || committedOrder == _observedOrder.end() || committedOrder->second != staged.order;
+    staged.inventoryChanged = committedOrder == _observedOrder.end()
+        || committedOrder->second != staged.order;
     return staged;
 }
 
@@ -189,15 +192,15 @@ GocatorSourceController::Observation GocatorSourceController::observeSelection(
             stagedSystem = stageSystem(*systemState, observation.connectionId);
             observation.parameters.insert(observation.parameters.end(),
                 stagedSystem->parameters.begin(), stagedSystem->parameters.end());
-            inventoryChanged = inventoryChanged || stagedSystem->changed;
+            inventoryChanged = inventoryChanged || stagedSystem->inventoryChanged;
         }
         if (includeScanner && _readResource) {
             stagedScanner = stageResource(std::move(scannerParameters), "Scanner", &observation);
-            inventoryChanged = inventoryChanged || stagedScanner->changed;
+            inventoryChanged = inventoryChanged || stagedScanner->inventoryChanged;
         }
         if (includeSensor && _readResource) {
             stagedSensor = stageResource(std::move(sensorParameters), "Sensor", &observation);
-            inventoryChanged = inventoryChanged || stagedSensor->changed;
+            inventoryChanged = inventoryChanged || stagedSensor->inventoryChanged;
         }
 
         {
@@ -279,11 +282,18 @@ GocatorSourceController::StagedResourceObservation GocatorSourceController::stag
         const bool leafChanged = !next.present || next.rawValue != parameter.rawValue
             || next.enumRawValues != parameter.enumRawValues
             || !sameDescriptorExceptRevision(next.descriptor, parameter.descriptor);
+        // Only an appearance or an exact-target (including selector) change is an
+        // inventory change; every other leaf change advances just this revision.
+        const bool targetChanged = !next.present
+            || next.descriptor.target.connectionId != parameter.descriptor.target.connectionId
+            || next.descriptor.target.scope != parameter.descriptor.target.scope
+            || next.descriptor.target.name != parameter.descriptor.target.name
+            || next.descriptor.target.selectors != parameter.descriptor.target.selectors;
+        if (targetChanged) staged.inventoryChanged = true;
         // A removed leaf keeps its last revision so a reappearance can never reuse an old
         // revision and pass an expectedRevision fence (ABA).
         if (leafChanged) {
             next.revision = next.revision == 0 ? 1 : next.revision + 1;
-            staged.changed = true;
         }
         next.present = true;
         next.rawValue = parameter.rawValue;
@@ -306,13 +316,13 @@ GocatorSourceController::StagedResourceObservation GocatorSourceController::stag
         auto& update = staged.updates[entry.first];
         update = entry.second;
         update.present = false;
-        staged.changed = true;
+        staged.inventoryChanged = true;
     }
     // Offset-based continuations slice the observation order, so a pure reorder with unchanged
     // leaves still advances the coherent inventory revision.
     const auto committedOrder = _observedOrder.find(scope);
     if (committedOrder == _observedOrder.end() || committedOrder->second != staged.order)
-        staged.changed = true;
+        staged.inventoryChanged = true;
     return staged;
 }
 

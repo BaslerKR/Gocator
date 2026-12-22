@@ -139,14 +139,16 @@ private:
         std::optional<Gocator::SystemState> state;
         std::uint64_t parameterRevision = 0;
         std::vector<std::string> order;
-        bool changed = false;
+        /** @brief Whether the ordered exact System targets changed. */
+        bool inventoryChanged = false;
     };
 
     /** @brief Staged resource observation; applied only after every selected scope reads. */
     struct StagedResourceObservation {
         std::map<std::string, ObservedParameter> updates;
         std::vector<std::string> order;
-        bool changed = false;
+        /** @brief Whether the ordered exact targets of this scope changed. */
+        bool inventoryChanged = false;
     };
 
     /** @brief Result of one full observation. */
@@ -188,8 +190,9 @@ private:
     std::vector<gocator::ResourceParameter> readResource(Gocator::ParameterTarget target,
         const std::string& scope, const std::string& connectionId);
     /** @brief Stages one flattened resource scope against the committed cache and appends its
-     *  descriptors to @p observation. Any schema-only descriptor change, raw-value change or
-     *  observation-order change marks the staged scope changed.
+     *  descriptors to @p observation. Any schema-only descriptor change or raw-value change
+     *  advances only that leaf's revision; an appearance, removal, reorder or selector
+     *  change marks the staged scope inventory-changed.
      */
     StagedResourceObservation stageResource(std::vector<gocator::ResourceParameter> flattened,
         const std::string& scope, Observation* observation);
