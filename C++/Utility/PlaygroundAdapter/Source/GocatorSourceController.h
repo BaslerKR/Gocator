@@ -124,12 +124,29 @@ public:
     };
 private:
 
-    /** @brief Last observed state of one flattened resource leaf. */
+    /** @brief Last committed state of one flattened resource leaf. */
     struct ObservedParameter {
         std::uint64_t revision = 0;
+        DeviceParameterDescriptor descriptor;
         QJsonValue rawValue;
-        bool writable = false;
+        std::vector<QJsonValue> enumRawValues;
         bool present = false;
+    };
+
+    /** @brief Staged System observation; committed only after every selected scope reads. */
+    struct StagedSystemObservation {
+        std::vector<DeviceParameterDescriptor> parameters;
+        std::optional<Gocator::SystemState> state;
+        std::uint64_t parameterRevision = 0;
+        std::vector<std::string> order;
+        bool changed = false;
+    };
+
+    /** @brief Staged resource observation; applied only after every selected scope reads. */
+    struct StagedResourceObservation {
+        std::map<std::string, ObservedParameter> updates;
+        std::vector<std::string> order;
+        bool changed = false;
     };
 
     /** @brief Result of one full observation. */
@@ -153,18 +170,29 @@ private:
     DeviceParameterResult scheduleParameterWork(std::function<void()> work);
     DeviceParameterResult parameterWork(DeviceParameterTarget target,
         std::optional<DeviceParameterValue> value, std::optional<std::uint64_t> revision, ParameterCompletion completion);
-    std::vector<DeviceParameterDescriptor> observeSystem(const Gocator::SystemState& state,
-        const std::string& connectionId, bool* changed = nullptr);
+    /** @brief Stages one System observation against the committed cache without mutating it. */
+    StagedSystemObservation stageSystem(const Gocator::SystemState& state,
+        const std::string& connectionId);
     /** @brief Observes every resource scope and publishes differences under one cycle lock.
      *  @param snapshot When true, queues a complete snapshot instead of only the differences.
      */
     Observation observeAll(bool snapshot = false);
-    /** @brief Observes selected scopes under one cycle lock, stamping the coherent inventory revision. */
+    /** @brief Observes selected scopes under one cycle lock, stamping the coherent inventory revision.
+     *  @note Selected scopes are read and staged first; a failure in any selected scope discards
+     *        every staged update so no change is committed under the previous inventory revision.
+     *        A connection reset is committed as a safe invalidation before the reads.
+     */
     Observation observeSelection(bool includeSystem, bool includeScanner, bool includeSensor,
         const std::string* expectedConnectionId, bool publish, bool snapshot);
-    /** @brief Updates one resource scope's revision cache and appends its descriptors. */
-    void observeResource(Observation* observation, Gocator::ParameterTarget target,
-        const std::string& scope, const std::string& connectionId, bool* changed = nullptr);
+    /** @brief Reads and flattens one resource scope without touching the observation cache. */
+    std::vector<gocator::ResourceParameter> readResource(Gocator::ParameterTarget target,
+        const std::string& scope, const std::string& connectionId);
+    /** @brief Stages one flattened resource scope against the committed cache and appends its
+     *  descriptors to @p observation. Any schema-only descriptor change, raw-value change or
+     *  observation-order change marks the staged scope changed.
+     */
+    StagedResourceObservation stageResource(std::vector<gocator::ResourceParameter> flattened,
+        const std::string& scope, Observation* observation);
     /** @brief Advances the nonzero coherent revision under the observation lock. */
     std::uint64_t nextInventoryRevisionLocked();
     /** @brief Builds one complete snapshot from the last observation, never calling the SDK. */
@@ -192,6 +220,8 @@ private:
     std::mutex _observationCycleMutex;
     std::map<std::string, DeviceParameterDescriptor> _publishedParameters;
     std::map<std::string, ObservedParameter> _observedParameters;
+    /** @brief Last committed leaf-key order per scope; a reorder advances the inventory revision. */
+    std::map<std::string, std::vector<std::string>> _observedOrder;
     std::vector<DeviceParameterDescriptor> _lastCatalog;
     std::string _lastConnectionId;
     /** @brief Connection that owns the current subscriptions; used to terminate them on failure. */

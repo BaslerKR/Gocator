@@ -16,6 +16,38 @@ std::string scopeKey(const std::string& scope, const std::string& name)
     return scope + '\x1f' + name;
 }
 
+/** @brief Compares every descriptor field except the revision the observation cache stamps. */
+bool sameDescriptorExceptRevision(const DeviceParameterDescriptor& left,
+    const DeviceParameterDescriptor& right)
+{
+    return left.target.connectionId == right.target.connectionId
+        && left.target.scope == right.target.scope
+        && left.target.name == right.target.name
+        && left.target.selectors == right.target.selectors
+        && left.kind == right.kind
+        && left.displayName == right.displayName
+        && left.description == right.description
+        && left.unit == right.unit
+        && left.available == right.available
+        && left.readable == right.readable
+        && left.writable == right.writable
+        && left.unavailableReason == right.unavailableReason
+        && left.observationError == right.observationError
+        && left.value == right.value
+        && left.integerMinimum == right.integerMinimum
+        && left.integerMaximum == right.integerMaximum
+        && left.integerIncrement == right.integerIncrement
+        && left.floatMinimum == right.floatMinimum
+        && left.floatMaximum == right.floatMaximum
+        && left.floatIncrement == right.floatIncrement
+        && left.enumEntries == right.enumEntries
+        && left.categoryPath == right.categoryPath
+        && left.visibility == right.visibility
+        && left.representation == right.representation
+        && left.selectorRelations == right.selectorRelations
+        && left.producerShared == right.producerShared;
+}
+
 bool parseResource(const std::string& schemaText, const std::string& dataText,
     QJsonObject* schema, QJsonObject* data, std::string* error)
 {
@@ -49,20 +81,27 @@ std::uint64_t GocatorSourceController::nextInventoryRevisionLocked()
     return _inventoryRevision;
 }
 
-std::vector<DeviceParameterDescriptor> GocatorSourceController::observeSystem(
-    const Gocator::SystemState& state, const std::string& connectionId, bool* changed)
+GocatorSourceController::StagedSystemObservation GocatorSourceController::stageSystem(
+    const Gocator::SystemState& state, const std::string& connectionId)
 {
+    StagedSystemObservation staged;
     std::lock_guard<std::mutex> lock(_observationMutex);
     const bool systemChanged = !_lastSystemState
         || _lastSystemState->connectionGeneration != state.connectionGeneration
         || _lastSystemState->running != state.running
         || _lastSystemState->quickEditEnabled != state.quickEditEnabled;
-    if (systemChanged) ++_parameterRevision;
-    if (changed) *changed = systemChanged;
-    _lastSystemState = state;
-    auto parameters = gocator::systemParameters(state, _parameterIdentity, _parameterRevision);
-    for (auto& parameter : parameters) parameter.target.connectionId = connectionId;
-    return parameters;
+    staged.parameterRevision = _parameterRevision + (systemChanged ? 1 : 0);
+    staged.state = state;
+    staged.parameters = gocator::systemParameters(state, _parameterIdentity, staged.parameterRevision);
+    staged.order.reserve(staged.parameters.size());
+    for (auto& parameter : staged.parameters) {
+        parameter.target.connectionId = connectionId;
+        staged.order.push_back(scopeKey(parameter.target.scope, parameter.target.name));
+    }
+    const auto committedOrder = _observedOrder.find("System");
+    staged.changed = systemChanged
+        || committedOrder == _observedOrder.end() || committedOrder->second != staged.order;
+    return staged;
 }
 
 GocatorSourceController::Observation GocatorSourceController::observeAll(bool snapshot)
@@ -109,12 +148,15 @@ GocatorSourceController::Observation GocatorSourceController::observeSelection(
         }
 
         bool connectionReset = false;
-        bool inventoryChanged = false;
         {
             std::lock_guard<std::mutex> lock(_observationMutex);
             if (_lastConnectionId != observation.connectionId) {
                 // Revisions belong to one connection generation; a reconnect starts a fresh tree.
+                // Committing this invalidation before the reads is safe: the inventory revision
+                // advances and the caches restart, so a later read failure cannot resurrect the
+                // previous generation under the old revision.
                 _observedParameters.clear();
+                _observedOrder.clear();
                 _publishedParameters.clear();
                 _lastSystemState.reset();
                 _parameterRevision = 0;
@@ -124,28 +166,55 @@ GocatorSourceController::Observation GocatorSourceController::observeSelection(
             }
         }
 
+        // Read every selected scope before staging anything. A failure in a later scope throws
+        // here and discards the earlier reads, leaving the committed caches and the inventory
+        // revision untouched; the retry re-observes the same changes coherently.
+        std::vector<gocator::ResourceParameter> scannerParameters;
+        std::vector<gocator::ResourceParameter> sensorParameters;
+        if (includeScanner && _readResource) {
+            scannerParameters = readResource(Gocator::ParameterTarget::Scanner, "Scanner",
+                observation.connectionId);
+        }
+        if (includeSensor && _readResource) {
+            sensorParameters = readResource(Gocator::ParameterTarget::Sensor, "Sensor",
+                observation.connectionId);
+        }
+
+        std::optional<StagedSystemObservation> stagedSystem;
+        std::optional<StagedResourceObservation> stagedScanner;
+        std::optional<StagedResourceObservation> stagedSensor;
+        bool inventoryChanged = false;
         if (includeSystem && systemState) {
             observation.systemState = *systemState;
-            bool systemChanged = false;
-            auto system = observeSystem(*systemState, observation.connectionId, &systemChanged);
-            observation.parameters.insert(observation.parameters.end(), system.begin(), system.end());
-            inventoryChanged = inventoryChanged || systemChanged;
+            stagedSystem = stageSystem(*systemState, observation.connectionId);
+            observation.parameters.insert(observation.parameters.end(),
+                stagedSystem->parameters.begin(), stagedSystem->parameters.end());
+            inventoryChanged = inventoryChanged || stagedSystem->changed;
         }
-        if (includeScanner) {
-            bool resourceChanged = false;
-            observeResource(&observation, Gocator::ParameterTarget::Scanner, "Scanner",
-                observation.connectionId, &resourceChanged);
-            inventoryChanged = inventoryChanged || resourceChanged;
+        if (includeScanner && _readResource) {
+            stagedScanner = stageResource(std::move(scannerParameters), "Scanner", &observation);
+            inventoryChanged = inventoryChanged || stagedScanner->changed;
         }
-        if (includeSensor) {
-            bool resourceChanged = false;
-            observeResource(&observation, Gocator::ParameterTarget::Sensor, "Sensor",
-                observation.connectionId, &resourceChanged);
-            inventoryChanged = inventoryChanged || resourceChanged;
+        if (includeSensor && _readResource) {
+            stagedSensor = stageResource(std::move(sensorParameters), "Sensor", &observation);
+            inventoryChanged = inventoryChanged || stagedSensor->changed;
         }
 
         {
             std::lock_guard<std::mutex> lock(_observationMutex);
+            if (stagedSystem) {
+                _lastSystemState = stagedSystem->state;
+                _parameterRevision = stagedSystem->parameterRevision;
+                _observedOrder["System"] = std::move(stagedSystem->order);
+            }
+            const auto commitResource = [this](StagedResourceObservation& staged,
+                const std::string& scope) {
+                for (auto& update : staged.updates)
+                    _observedParameters[update.first] = std::move(update.second);
+                _observedOrder[scope] = std::move(staged.order);
+            };
+            if (stagedScanner) commitResource(*stagedScanner, "Scanner");
+            if (stagedSensor) commitResource(*stagedSensor, "Sensor");
             if (!connectionReset && inventoryChanged) nextInventoryRevisionLocked();
             observation.inventoryRevision = _inventoryRevision;
             if (publish) _lastCatalog = observation.parameters;
@@ -164,13 +233,10 @@ GocatorSourceController::Observation GocatorSourceController::observeSelection(
     return observation;
 }
 
-void GocatorSourceController::observeResource(Observation* observation,
-    Gocator::ParameterTarget target, const std::string& scope, const std::string& connectionId,
-    bool* changed)
+std::vector<gocator::ResourceParameter> GocatorSourceController::readResource(
+    Gocator::ParameterTarget target, const std::string& scope, const std::string& connectionId)
 {
-    if (changed) *changed = false;
-    if (!observation) return;
-    if (!_readResource) return;
+    if (!_readResource) return {};
 
     ResourceSnapshot snapshot;
     std::string readError;
@@ -191,41 +257,63 @@ void GocatorSourceController::observeResource(Observation* observation,
         }
     }
     if (!readError.empty()) throw std::runtime_error(readError);
+    return flattened;
+}
 
-    std::vector<std::string> seen;
-    bool resourceChanged = false;
-    {
-        std::lock_guard<std::mutex> lock(_observationMutex);
-        seen.reserve(flattened.size());
-        for (auto& parameter : flattened) {
-            const auto key = scopeKey(scope, parameter.descriptor.target.name);
-            seen.push_back(key);
-            auto& cached = _observedParameters[key];
-            const bool leafChanged = !cached.present || cached.rawValue != parameter.rawValue
-                || cached.writable != parameter.descriptor.writable;
-            // A removed leaf keeps its last revision so a reappearance can never reuse an old
-            // revision and pass an expectedRevision fence (ABA).
-            if (leafChanged) {
-                cached.revision = cached.revision == 0 ? 1 : cached.revision + 1;
-                resourceChanged = true;
-            }
-            cached.present = true;
-            cached.rawValue = parameter.rawValue;
-            cached.writable = parameter.descriptor.writable;
-            parameter.descriptor.revision = cached.revision;
+GocatorSourceController::StagedResourceObservation GocatorSourceController::stageResource(
+    std::vector<gocator::ResourceParameter> flattened, const std::string& scope,
+    Observation* observation)
+{
+    StagedResourceObservation staged;
+    std::lock_guard<std::mutex> lock(_observationMutex);
+    staged.order.reserve(flattened.size());
+    for (auto& parameter : flattened) {
+        const auto key = scopeKey(scope, parameter.descriptor.target.name);
+        staged.order.push_back(key);
+        const auto committed = _observedParameters.find(key);
+        ObservedParameter next = committed != _observedParameters.end()
+            ? committed->second : ObservedParameter{};
+        // A schema-only change (bounds, enum entries or any other descriptor field) is a leaf
+        // change even when the raw value and writability stay the same: a write fenced by the
+        // previous revision must not be validated against the new constraints.
+        const bool leafChanged = !next.present || next.rawValue != parameter.rawValue
+            || next.enumRawValues != parameter.enumRawValues
+            || !sameDescriptorExceptRevision(next.descriptor, parameter.descriptor);
+        // A removed leaf keeps its last revision so a reappearance can never reuse an old
+        // revision and pass an expectedRevision fence (ABA).
+        if (leafChanged) {
+            next.revision = next.revision == 0 ? 1 : next.revision + 1;
+            staged.changed = true;
+        }
+        next.present = true;
+        next.rawValue = parameter.rawValue;
+        next.enumRawValues = parameter.enumRawValues;
+        next.descriptor = parameter.descriptor;
+        next.descriptor.revision = next.revision;
+        staged.updates[key] = next;
+        if (observation) {
+            parameter.descriptor.revision = next.revision;
             observation->parameters.push_back(parameter.descriptor);
             observation->resourceParameters.push_back(parameter);
         }
-        std::sort(seen.begin(), seen.end());
-        const auto prefix = scopeKey(scope, {});
-        for (auto& entry : _observedParameters) {
-            if (entry.first.compare(0, prefix.size(), prefix) != 0 || !entry.second.present) continue;
-            if (std::binary_search(seen.begin(), seen.end(), entry.first)) continue;
-            entry.second.present = false;
-            resourceChanged = true;
-        }
     }
-    if (changed) *changed = resourceChanged;
+    std::vector<std::string> seen = staged.order;
+    std::sort(seen.begin(), seen.end());
+    const auto prefix = scopeKey(scope, {});
+    for (const auto& entry : _observedParameters) {
+        if (entry.first.compare(0, prefix.size(), prefix) != 0 || !entry.second.present) continue;
+        if (std::binary_search(seen.begin(), seen.end(), entry.first)) continue;
+        auto& update = staged.updates[entry.first];
+        update = entry.second;
+        update.present = false;
+        staged.changed = true;
+    }
+    // Offset-based continuations slice the observation order, so a pure reorder with unchanged
+    // leaves still advances the coherent inventory revision.
+    const auto committedOrder = _observedOrder.find(scope);
+    if (committedOrder == _observedOrder.end() || committedOrder->second != staged.order)
+        staged.changed = true;
+    return staged;
 }
 
 DeviceParameterChange GocatorSourceController::snapshotChange(const std::string& connectionId,

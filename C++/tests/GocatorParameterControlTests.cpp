@@ -50,6 +50,8 @@ private slots:
     void parameterQueryTeardownDrains();
     void parameterQueryContinuationOffsetBoundary();
     void parameterQueryRevisionExhaustionFailsClosed();
+    void parameterQuerySchemaOnlyChangeAdvancesRevisions();
+    void parameterQuerySensorFailureDiscardsStagedChanges();
 };
 
 namespace {
@@ -118,6 +120,7 @@ struct ResourceFake {
     QJsonObject sensorData;
     std::vector<std::string> writes;
     bool failReads = false;
+    bool failSensorReads = false;
     bool failReadsAfterWrite = false;
     int scannerReads = 0;
     int sensorReads = 0;
@@ -130,6 +133,8 @@ struct ResourceFake {
         if (target == Gocator::ParameterTarget::Scanner) ++scannerReads;
         else ++sensorReads;
         if (failReads) throw std::runtime_error("fake resource read failure");
+        if (failSensorReads && target == Gocator::ParameterTarget::Sensor)
+            throw std::runtime_error("fake sensor read failure");
         const auto schema = target == Gocator::ParameterTarget::Scanner ? scannerSchema : sensorSchema;
         const auto data = target == Gocator::ParameterTarget::Scanner ? scannerData : sensorData;
         return {QJsonDocument(schema).toJson(QJsonDocument::Compact).toStdString(),
@@ -1819,6 +1824,210 @@ void GocatorParameterControlTests::parameterQueryRevisionExhaustionFailsClosed()
     QCOMPARE(reconnectedAgain.result.error, Error::BackendFailure);
     QVERIFY(reconnectedAgain.parameters.empty());
     QVERIFY(!reconnectedAgain.continuation);
+}
+
+void GocatorParameterControlTests::parameterQuerySchemaOnlyChangeAdvancesRevisions()
+{
+    using Error = DeviceParameterError;
+    ResourceFake fake;
+    setLargeScanner(fake, 140);
+    GocatorSourceController controller(nullptr);
+    bindResourceFake(controller, fake);
+    const auto connection = controller.currentConnectionId(3);
+    const DeviceParameterQueryFilter filter{connection, "Scanner", ""};
+
+    auto initial = awaitPage(controller, filter);
+    QCOMPARE(initial.result.error, Error::None);
+    QVERIFY(initial.continuation.has_value());
+    const auto* field001Before = find(initial.parameters, "Scanner", "/parameters/field001");
+    QVERIFY(field001Before);
+    QVERIFY(!field001Before->integerMinimum && !field001Before->integerMaximum);
+
+    // An unchanged re-observation keeps the coherent and leaf revisions.
+    auto unchanged = awaitPage(controller, filter);
+    QCOMPARE(unchanged.result.error, Error::None);
+    QCOMPARE(unchanged.revision, initial.revision);
+    const auto* field001Unchanged = find(unchanged.parameters, "Scanner", "/parameters/field001");
+    QVERIFY(field001Unchanged);
+    QCOMPARE(field001Unchanged->revision, field001Before->revision);
+
+    const auto mutateField = [&fake](const QString& name, const QJsonObject& patch) {
+        std::lock_guard<std::mutex> lock(fake.mutex);
+        auto properties = fake.scannerSchema["properties"].toObject();
+        auto parameters = properties["parameters"].toObject();
+        auto fields = parameters["properties"].toObject();
+        auto field = fields[name].toObject();
+        for (auto it = patch.begin(); it != patch.end(); ++it) field.insert(it.key(), it.value());
+        fields[name] = field;
+        parameters["properties"] = fields;
+        properties["parameters"] = parameters;
+        fake.scannerSchema["properties"] = properties;
+    };
+    const auto expectStaleAfterSchemaChange = [&](const DeviceParameterQueryPage& before,
+        DeviceParameterQueryContinuation continuation, const QString& name,
+        std::uint64_t leafRevisionBefore, DeviceParameterQueryPage* freshOut) {
+        auto fresh = awaitPage(controller, filter);
+        QCOMPARE(fresh.result.error, Error::None);
+        QVERIFY(fresh.revision > before.revision);
+        const auto* leaf = find(fresh.parameters, "Scanner",
+            (QStringLiteral("/parameters/") + name).toStdString());
+        QVERIFY(leaf);
+        QVERIFY(leaf->revision > leafRevisionBefore);
+        const auto stale = awaitPage(controller, filter, continuation);
+        QCOMPARE(stale.result.error, Error::Conflict);
+        QCOMPARE(stale.result.effect, DeviceParameterEffect::None);
+        QVERIFY(!stale.result.descriptor);
+        QCOMPARE(stale.connectionId, connection);
+        QVERIFY(stale.parameters.empty());
+        QVERIFY(!stale.continuation);
+        *freshOut = std::move(fresh);
+    };
+
+    // Bounds change with the same value and writability.
+    {
+        const auto before = unchanged;
+        const auto continuation = *before.continuation;
+        const auto leafRevision = find(before.parameters, "Scanner", "/parameters/field001")->revision;
+        mutateField(QStringLiteral("field001"),
+            QJsonObject{{"minimum", 0}, {"maximum", 200}, {"multipleOf", 1}});
+        DeviceParameterQueryPage fresh;
+        expectStaleAfterSchemaChange(before, continuation,
+            QStringLiteral("field001"), leafRevision, &fresh);
+        const auto* leaf = find(fresh.parameters, "Scanner", "/parameters/field001");
+        QVERIFY(leaf);
+        QVERIFY(leaf->integerMinimum && *leaf->integerMinimum == 0);
+        QVERIFY(leaf->integerMaximum && *leaf->integerMaximum == 200);
+        QVERIFY(leaf->integerIncrement && *leaf->integerIncrement == 1);
+        unchanged = fresh;
+    }
+
+    // Descriptor fields change with the same value and writability.
+    {
+        auto before = awaitPage(controller, filter);
+        QCOMPARE(before.revision, unchanged.revision);
+        const auto continuation = *before.continuation;
+        const auto leafRevision = find(before.parameters, "Scanner", "/parameters/field002")->revision;
+        mutateField(QStringLiteral("field002"), QJsonObject{
+            {"title", "Renamed field002"}, {"unit", "mm"}, {"description", "Renamed description"}});
+        DeviceParameterQueryPage fresh;
+        expectStaleAfterSchemaChange(before, continuation,
+            QStringLiteral("field002"), leafRevision, &fresh);
+        const auto* leaf = find(fresh.parameters, "Scanner", "/parameters/field002");
+        QVERIFY(leaf);
+        QCOMPARE(leaf->displayName, std::string("Renamed field002"));
+        QCOMPARE(leaf->unit, std::string("mm"));
+        QCOMPARE(leaf->description, std::string("Renamed description"));
+        unchanged = fresh;
+    }
+
+    // Enum entries appear with the same raw value and writability.
+    {
+        auto before = awaitPage(controller, filter);
+        QCOMPARE(before.revision, unchanged.revision);
+        const auto continuation = *before.continuation;
+        const auto leafRevision = find(before.parameters, "Scanner", "/parameters/field003")->revision;
+        mutateField(QStringLiteral("field003"), QJsonObject{
+            {"enum", QJsonArray{103, 3}}, {"enumText", QJsonArray{"Other", "Current"}}});
+        DeviceParameterQueryPage fresh;
+        expectStaleAfterSchemaChange(before, continuation,
+            QStringLiteral("field003"), leafRevision, &fresh);
+        const auto* leaf = find(fresh.parameters, "Scanner", "/parameters/field003");
+        QVERIFY(leaf);
+        QCOMPARE(leaf->kind, DeviceParameterKind::Enumeration);
+        QVERIFY(leaf->enumEntries == (std::vector<std::string>{"Other", "Current"}));
+        QVERIFY(leaf->value && std::get<std::string>(*leaf->value) == "Current");
+        unchanged = fresh;
+    }
+
+    // Reordering the same enum entries keeps the decoded value but changes the descriptor.
+    {
+        auto before = awaitPage(controller, filter);
+        QCOMPARE(before.revision, unchanged.revision);
+        const auto continuation = *before.continuation;
+        const auto leafRevision = find(before.parameters, "Scanner", "/parameters/field003")->revision;
+        mutateField(QStringLiteral("field003"), QJsonObject{
+            {"enum", QJsonArray{3, 103}}, {"enumText", QJsonArray{"Current", "Other"}}});
+        DeviceParameterQueryPage fresh;
+        expectStaleAfterSchemaChange(before, continuation,
+            QStringLiteral("field003"), leafRevision, &fresh);
+        const auto* leaf = find(fresh.parameters, "Scanner", "/parameters/field003");
+        QVERIFY(leaf);
+        QVERIFY(leaf->enumEntries == (std::vector<std::string>{"Current", "Other"}));
+        QVERIFY(leaf->value && std::get<std::string>(*leaf->value) == "Current");
+    }
+    QVERIFY(fake.writes.empty());
+}
+
+void GocatorParameterControlTests::parameterQuerySensorFailureDiscardsStagedChanges()
+{
+    using Error = DeviceParameterError;
+    ResourceFake fake;
+    setLargeScanner(fake, 140);
+    GocatorSourceController controller(nullptr);
+    bindResourceFake(controller, fake);
+    const auto connection = controller.currentConnectionId(3);
+    Gocator::SystemState systemState{3, Gocator::SystemState::Running::Ready, false};
+    controller._readSystem = [&systemState] { return systemState; };
+    const DeviceParameterQueryFilter filter{connection, "", ""};
+
+    auto initial = awaitPage(controller, filter);
+    QCOMPARE(initial.result.error, Error::None);
+    QVERIFY(initial.continuation.has_value());
+    const auto* field000Before = find(initial.parameters, "Scanner", "/parameters/field000");
+    QVERIFY(field000Before);
+    const auto scannerRevisionBefore = field000Before->revision;
+    const auto* quickBefore = find(initial.parameters, "System", "quickEditEnabled");
+    QVERIFY(quickBefore);
+    const auto systemRevisionBefore = quickBefore->revision;
+
+    // Scanner and System change, then the Sensor read fails. The full observation must not
+    // commit the earlier scopes under the previous inventory revision.
+    setLargeScannerValue(fake, QStringLiteral("field000"), 999);
+    systemState.quickEditEnabled = true;
+    {
+        std::lock_guard<std::mutex> lock(fake.mutex);
+        fake.failSensorReads = true;
+    }
+    fake.scannerReads = 0;
+    fake.sensorReads = 0;
+    const auto failed = awaitPage(controller, filter);
+    QCOMPARE(failed.result.error, Error::BackendFailure);
+    QCOMPARE(failed.result.effect, DeviceParameterEffect::None);
+    QVERIFY(!failed.result.descriptor);
+    QVERIFY(failed.parameters.empty());
+    QVERIFY(!failed.continuation);
+    QCOMPARE(fake.scannerReads, 1);
+    QCOMPARE(fake.sensorReads, 1);
+    QVERIFY(fake.writes.empty());
+
+    // Retrying the pre-failure continuation after Sensor recovers is stale: the Scanner and
+    // System changes are re-observed and advance the coherent revision.
+    {
+        std::lock_guard<std::mutex> lock(fake.mutex);
+        fake.failSensorReads = false;
+    }
+    const auto stale = awaitPage(controller, filter, *initial.continuation);
+    QCOMPARE(stale.result.error, Error::Conflict);
+    QCOMPARE(stale.result.effect, DeviceParameterEffect::None);
+    QVERIFY(!stale.result.descriptor);
+    QCOMPARE(stale.connectionId, connection);
+    QVERIFY(stale.parameters.empty());
+    QVERIFY(!stale.continuation);
+
+    auto fresh = awaitPage(controller, filter);
+    QCOMPARE(fresh.result.error, Error::None);
+    QVERIFY(fresh.revision > initial.revision);
+    const auto* field000 = find(fresh.parameters, "Scanner", "/parameters/field000");
+    QVERIFY(field000);
+    QVERIFY(field000->revision > scannerRevisionBefore);
+    QVERIFY(field000->value && std::get<std::int64_t>(*field000->value) == 999);
+    auto systemPage = awaitPage(controller, {connection, "System", ""});
+    QCOMPARE(systemPage.result.error, Error::None);
+    const auto* quick = find(systemPage.parameters, "System", "quickEditEnabled");
+    QVERIFY(quick);
+    QVERIFY(quick->revision > systemRevisionBefore);
+    QVERIFY(quick->value && std::get<bool>(*quick->value));
+    QVERIFY(fake.writes.empty());
 }
 
 QTEST_MAIN(GocatorParameterControlTests)
