@@ -120,7 +120,7 @@ DeviceParameterResult GocatorSourceController::requestParameterPage(DeviceParame
             const bool includeSystem = filter.scope.empty() || filter.scope == "System";
             const bool includeScanner = filter.scope.empty() || filter.scope == "Scanner";
             const bool includeSensor = filter.scope.empty() || filter.scope == "Sensor";
-            const auto observation = observeSelection(includeSystem, includeScanner, includeSensor,
+            auto observation = observeSelection(includeSystem, includeScanner, includeSensor,
                 &filter.connectionId, false, false);
             if (observation.staleConnection) {
                 page = failedQueryPage(filter, Error::Conflict,
@@ -141,15 +141,16 @@ DeviceParameterResult GocatorSourceController::requestParameterPage(DeviceParame
                 return;
             }
 
-            std::vector<DeviceParameterDescriptor> matches;
-            matches.reserve(observation.parameters.size());
-            for (const auto& descriptor : observation.parameters) {
-                if (!filter.scope.empty() && descriptor.target.scope != filter.scope) continue;
-                if (!filter.name.empty() && descriptor.target.name != filter.name) continue;
-                matches.push_back(descriptor);
-            }
+            const auto matches = [&filter](const DeviceParameterDescriptor& descriptor) {
+                if (!filter.scope.empty() && descriptor.target.scope != filter.scope) return false;
+                if (!filter.name.empty() && descriptor.target.name != filter.name) return false;
+                return true;
+            };
+            std::uint64_t matchCount = 0;
+            for (const auto& descriptor : observation.parameters)
+                if (matches(descriptor)) ++matchCount;
             const auto offset = continuation ? continuation->nextOffset : std::uint64_t(0);
-            if (offset > static_cast<std::uint64_t>(matches.size())) {
+            if (offset > matchCount || (continuation && offset == matchCount)) {
                 page = failedQueryPage(filter, Error::Conflict,
                     "The query continuation offset is outside the inventory.");
                 complete(completion, std::move(page));
@@ -160,13 +161,16 @@ DeviceParameterResult GocatorSourceController::requestParameterPage(DeviceParame
             page.connectionId = filter.connectionId;
             page.revision = observation.inventoryRevision;
             page.offset = offset;
-            const auto start = static_cast<std::size_t>(offset);
-            const auto finish = std::min(matches.size(),
-                start + std::min(deviceParameterQueryPageLimit, matches.size() - start));
-            for (auto index = start; index < finish; ++index)
-                page.parameters.push_back(std::move(matches[index]));
+            std::uint64_t matched = 0;
+            for (auto& descriptor : observation.parameters) {
+                if (!matches(descriptor)) continue;
+                const auto index = matched++;
+                if (index < offset) continue;
+                if (page.parameters.size() == deviceParameterQueryPageLimit) break;
+                page.parameters.push_back(std::move(descriptor));
+            }
             const auto nextOffset = offset + static_cast<std::uint64_t>(page.parameters.size());
-            if (nextOffset < static_cast<std::uint64_t>(matches.size())) {
+            if (nextOffset < matchCount) {
                 DeviceParameterQueryContinuation next;
                 next.filter = filter;
                 next.revision = observation.inventoryRevision;

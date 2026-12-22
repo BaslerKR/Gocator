@@ -39,10 +39,13 @@ bool parseResource(const std::string& schemaText, const std::string& dataText,
 
 std::uint64_t GocatorSourceController::nextInventoryRevisionLocked()
 {
-    if (_inventoryRevision == (std::numeric_limits<std::uint64_t>::max)())
-        _inventoryRevision = 1;
-    else
-        ++_inventoryRevision;
+    if (_inventoryRevisionExhausted
+        || _inventoryRevision == (std::numeric_limits<std::uint64_t>::max)()) {
+        _inventoryRevisionExhausted = true;
+        _inventoryRevision = 0;
+        return 0;
+    }
+    ++_inventoryRevision;
     return _inventoryRevision;
 }
 

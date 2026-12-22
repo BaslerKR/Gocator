@@ -186,6 +186,7 @@ private:
     std::optional<Gocator::SystemState> _lastSystemState;
     std::uint64_t _parameterRevision = 0;
     std::uint64_t _inventoryRevision = 0;
+    bool _inventoryRevisionExhausted = false;
     mutable std::mutex _observationMutex;
     /** @brief Serializes one complete read cycle so observations and publications stay ordered. */
     std::mutex _observationCycleMutex;

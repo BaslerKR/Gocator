@@ -48,6 +48,8 @@ private slots:
     void parameterQueryReconnectAndOffsetRefusal();
     void parameterQueryPreservesControlAndCopiesPage();
     void parameterQueryTeardownDrains();
+    void parameterQueryContinuationOffsetBoundary();
+    void parameterQueryRevisionExhaustionFailsClosed();
 };
 
 namespace {
@@ -1689,6 +1691,134 @@ void GocatorParameterControlTests::parameterQueryTeardownDrains()
     releaseThread.join();
     QCOMPARE(completions.load(), 1);
     QCOMPARE(busyCallbacks, 0);
+}
+
+
+void GocatorParameterControlTests::parameterQueryContinuationOffsetBoundary()
+{
+    using Error = DeviceParameterError;
+    ResourceFake fake;
+    setLargeScanner(fake, 140);
+    GocatorSourceController controller(nullptr);
+    bindResourceFake(controller, fake);
+    const auto connection = controller.currentConnectionId(3);
+    const DeviceParameterQueryFilter filter{connection, "Scanner", ""};
+    auto first = awaitPage(controller, filter);
+    QCOMPARE(first.result.error, Error::None);
+    QVERIFY(first.continuation.has_value());
+    QCOMPARE(first.parameters.size(), deviceParameterQueryPageLimit);
+    const auto continuation = *first.continuation;
+
+    // A continuation offset equal to or past the match count is outside the next page range.
+    auto atEnd = continuation;
+    atEnd.nextOffset = 140;
+    const auto atEndPage = awaitPage(controller, filter, atEnd);
+    QCOMPARE(atEndPage.result.error, Error::Conflict);
+    QCOMPARE(atEndPage.result.effect, DeviceParameterEffect::None);
+    QVERIFY(!atEndPage.result.descriptor);
+    QCOMPARE(atEndPage.connectionId, connection);
+    QVERIFY(atEndPage.parameters.empty());
+    QVERIFY(!atEndPage.continuation);
+
+    auto pastEnd = continuation;
+    pastEnd.nextOffset = 141;
+    const auto pastEndPage = awaitPage(controller, filter, pastEnd);
+    QCOMPARE(pastEndPage.result.error, Error::Conflict);
+    QCOMPARE(pastEndPage.result.effect, DeviceParameterEffect::None);
+    QVERIFY(!pastEndPage.result.descriptor);
+    QCOMPARE(pastEndPage.connectionId, connection);
+    QVERIFY(pastEndPage.parameters.empty());
+    QVERIFY(!pastEndPage.continuation);
+
+    // An initial query with zero matches and no continuation remains a successful empty page.
+    const DeviceParameterQueryFilter emptyFilter{connection, "Scanner", "/parameters/missing"};
+    const auto empty = awaitPage(controller, emptyFilter);
+    QCOMPARE(empty.result.error, Error::None);
+    QCOMPARE(empty.result.effect, DeviceParameterEffect::None);
+    QVERIFY(!empty.result.descriptor);
+    QCOMPARE(empty.connectionId, connection);
+    QVERIFY(empty.parameters.empty());
+    QVERIFY(!empty.continuation);
+    QCOMPARE(empty.offset, std::uint64_t{0});
+    QVERIFY(empty.revision > 0);
+}
+
+void GocatorParameterControlTests::parameterQueryRevisionExhaustionFailsClosed()
+{
+    using Error = DeviceParameterError;
+    using Effect = DeviceParameterEffect;
+    ResourceFake fake;
+    GocatorSourceController controller(nullptr);
+    bindResourceFake(controller, fake);
+    const auto connection = controller.currentConnectionId(3);
+    auto initial = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(initial.result.error, Error::None);
+    QVERIFY(initial.revision > 0);
+
+    const auto changeScanMode = [&fake](const int value) {
+        auto parameters = fake.scannerData["parameters"].toObject();
+        auto settings = parameters["scanModeSettings"].toObject();
+        settings["scanMode"] = value;
+        parameters["scanModeSettings"] = settings;
+        fake.scannerData["parameters"] = parameters;
+    };
+    controller._inventoryRevision = (std::numeric_limits<std::uint64_t>::max)() - 1;
+    changeScanMode(3);
+    auto atMax = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(atMax.result.error, Error::None);
+    QCOMPARE(atMax.revision, (std::numeric_limits<std::uint64_t>::max)());
+    const auto* scanMode = find(atMax.parameters, "Scanner",
+        "/parameters/scanModeSettings/scanMode");
+    QVERIFY(scanMode);
+    QVERIFY(scanMode->value && std::get<std::string>(*scanMode->value) == "Surface");
+
+    // The next change exhausts the coherent revision. It must not wrap to a reused low revision.
+    changeScanMode(2);
+    auto exhausted = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(exhausted.result.error, Error::BackendFailure);
+    QCOMPARE(exhausted.result.effect, Effect::None);
+    QVERIFY(!exhausted.result.descriptor);
+    QVERIFY(exhausted.parameters.empty());
+    QVERIFY(!exhausted.continuation);
+
+    auto repeated = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(repeated.result.error, Error::BackendFailure);
+    QCOMPARE(repeated.result.effect, Effect::None);
+    QVERIFY(repeated.parameters.empty());
+    QVERIFY(!repeated.continuation);
+
+    DeviceParameterQueryContinuation continuation;
+    continuation.filter = {connection, "Scanner", ""};
+    continuation.revision = atMax.revision;
+    continuation.nextOffset = 1;
+    auto continued = awaitPage(controller, {connection, "Scanner", ""}, continuation);
+    QCOMPARE(continued.result.error, Error::BackendFailure);
+    QCOMPARE(continued.result.effect, Effect::None);
+    QVERIFY(continued.parameters.empty());
+    QVERIFY(!continued.continuation);
+
+    changeScanMode(3);
+    auto afterChange = awaitPage(controller, {connection, "Scanner", ""});
+    QCOMPARE(afterChange.result.error, Error::BackendFailure);
+    QVERIFY(afterChange.parameters.empty());
+    QVERIFY(!afterChange.continuation);
+
+    auto system = awaitPage(controller, {connection, "System", ""});
+    QCOMPARE(system.result.error, Error::BackendFailure);
+    QVERIFY(system.parameters.empty());
+    QVERIFY(!system.continuation);
+
+    Gocator::ConnectionSnapshot snapshot{true, 4, "10.0.0.5", "10.0.0.5"};
+    controller._lifecycle.snapshot = [snapshot] { return snapshot; };
+    const auto newConnection = controller.currentConnectionId(4);
+    auto reconnected = awaitPage(controller, {newConnection, "Scanner", ""});
+    QCOMPARE(reconnected.result.error, Error::BackendFailure);
+    QVERIFY(reconnected.parameters.empty());
+    QVERIFY(!reconnected.continuation);
+    auto reconnectedAgain = awaitPage(controller, {newConnection, "Scanner", ""});
+    QCOMPARE(reconnectedAgain.result.error, Error::BackendFailure);
+    QVERIFY(reconnectedAgain.parameters.empty());
+    QVERIFY(!reconnectedAgain.continuation);
 }
 
 QTEST_MAIN(GocatorParameterControlTests)
