@@ -10,10 +10,12 @@
 #include "engine/GraphicsImageWriter.h"
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 
 class Gocator;
+struct GocatorFrameCaptureFacts;
 struct GocatorRangeRejection;
 struct GocatorImageRejection;
 
@@ -21,6 +23,8 @@ struct GocatorImageRejection;
 class GocatorGraphicsFrameStream final
 {
 public:
+    using FrameCallback =
+        std::function<void(GraphicsFrame&&, const GocatorFrameCaptureFacts&, unsigned int sourceIndex)>;
     using RejectedRange = std::function<void(const GocatorRangeRejection&, std::size_t)>;
     using RejectedImage = std::function<void(const GocatorImageRejection&, std::size_t)>;
     using StorageOutcome = std::function<void(GraphicsFrameError)>;
@@ -28,7 +32,7 @@ public:
     GocatorGraphicsFrameStream(
         Gocator* gocator,
         std::shared_ptr<GraphicsFrameContextSource> contextSource,
-        GraphicsFrameCallback callback,
+        FrameCallback callback,
         RejectedRange rejectedRange = {},
         RejectedImage rejectedImage = {},
         StorageOutcome storageOutcome = {},

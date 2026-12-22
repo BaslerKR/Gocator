@@ -37,6 +37,7 @@ namespace
 struct StampInfo
 {
     std::uint64_t frameIndex = 0;
+    std::uint64_t timestampTicks = 0;
     bool valid = false;
 };
 
@@ -183,7 +184,8 @@ struct SourceBytes
         if (msg.Type() == GoPxLSdk::MessageType::STAMP)
         {
             const auto& stamp = static_cast<const GoPxLSdk::GoGdpStamp&>(msg);
-            return {static_cast<std::uint64_t>(stamp.FrameIndex()), true};
+            return {static_cast<std::uint64_t>(stamp.FrameIndex()),
+                static_cast<std::uint64_t>(stamp.Timestamp()), true};
         }
     }
 
@@ -1115,17 +1117,19 @@ std::optional<GraphicsFrame> GocatorDataSetGraphicsFrameAdapter::convertFrameWit
     GraphicsFrameContextSource& contextSource,
     GocatorRangeRejection& rejection,
     GocatorImageRejection* imageRejection,
-    std::optional<std::uint64_t> frameIndex,
+    std::optional<std::uint64_t> controllerSequence,
     GraphicsFrameError* storageError,
     const std::atomic<bool>* cancelled,
-    GocatorFrameAnomalies* anomalies) const
+    GocatorFrameAnomalies* anomalies,
+    GocatorFrameCaptureFacts* captureFacts) const
 {
     rejection = {};
     if (imageRejection) *imageRejection = {};
     if (storageError) *storageError = GraphicsFrameError::None;
     if (anomalies) *anomalies = {};
+    if (captureFacts) *captureFacts = {};
     auto frame = convertGraphicsFrame(dataSet, request, contextSource, &rejection,
-        imageRejection, frameIndex, storageError, cancelled, anomalies);
+        imageRejection, controllerSequence, storageError, cancelled, anomalies, captureFacts);
     if (!frame || !frame->isValid()) return std::nullopt;
     const bool hasImage = frame->hasImage();
     const bool hasRange = frame->hasRangeFrame();
@@ -1152,10 +1156,11 @@ std::optional<GraphicsFrame> GocatorDataSetGraphicsFrameAdapter::convertGraphics
     GraphicsFrameContextSource& contextSource,
     GocatorRangeRejection* rejection,
     GocatorImageRejection* imageRejection,
-    std::optional<std::uint64_t> frameIndex,
+    std::optional<std::uint64_t> controllerSequence,
     GraphicsFrameError* storageError,
     const std::atomic<bool>* cancelled,
-    GocatorFrameAnomalies* anomalies) const
+    GocatorFrameAnomalies* anomalies,
+    GocatorFrameCaptureFacts* captureFacts) const
 {
     const bool wantsRange = hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::Range);
     const bool wantsImage = hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::Image);
@@ -1380,7 +1385,7 @@ std::optional<GraphicsFrame> GocatorDataSetGraphicsFrameAdapter::convertGraphics
     metadata.sourceName = "LMI Gocator";
     const GoPxLSdk::GoGdpMsg& primaryMsg = primaryRange ? *primaryRange : *primaryImage;
     metadata.frameId = frameId(primaryMsg, stamp);
-    metadata.frameIndex = frameIndex.value_or(stamp.valid ? stamp.frameIndex : primaryMsg.DataSetId());
+    metadata.frameIndex = controllerSequence.value_or(stamp.valid ? stamp.frameIndex : primaryMsg.DataSetId());
     builder.setMetadata(std::move(metadata));
 
     if (cancelled && cancelled->load(std::memory_order_acquire)) {
@@ -1401,6 +1406,15 @@ std::optional<GraphicsFrame> GocatorDataSetGraphicsFrameAdapter::convertGraphics
             sink.image(evidenceFromLayout(image->layout, GraphicsImageFailure::StorageRefused));
         }
         return std::nullopt;
+    }
+    if (captureFacts) {
+        if (stamp.valid) {
+            captureFacts->stampFrameIndex = stamp.frameIndex;
+            captureFacts->stampTimestampTicks = stamp.timestampTicks;
+        }
+        captureFacts->hasDatasetId = true;
+        captureFacts->datasetId = primaryMsg.DataSetId();
+        if (controllerSequence) captureFacts->controllerDeliverySequence = *controllerSequence;
     }
     return std::move(published).value();
 }

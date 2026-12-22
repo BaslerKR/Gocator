@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Publish immutable capture metadata and the matching package-scoped frame field dictionary on each Gocator `DeviceFrame`: stamp frame index and timestamp use the standard fields, while the GDP dataset identifier and controller delivery sequence use distinct vendor fields so neither is reported as a sensor frame ID or timestamp.
+
 - Deliver the frame payload and producer sequence through DeviceFrame in the device adapter. Retain an active frame callback until it returns when the consumer is cleared or replaced.
 
 - Refuse synchronous stop or close from a Gocator's own grab callback before changing acquisition state. Calls from outside that callback keep their synchronous behavior.

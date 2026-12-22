@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include "engine/GraphicsFrame.h"
 #include "DeviceRuntime/Contract/DeviceFrame.h"
+#include "GocatorFrameMetadata.h"
 #include "Internal/GocatorSelection.h"
 #include "Utility/PlaygroundAdapter/GocatorGraphicsFrameStream.h"
 #include "Utility/PlaygroundAdapter/GocatorDataSetGraphicsFrameAdapter.h"
@@ -441,7 +442,8 @@ void GocatorSourceController::rebuildGraphicsStream(const std::shared_ptr<Acquis
     _graphicsStream = std::make_unique<GocatorGraphicsFrameStream>(
         _gocator,
         run->contextState->source,
-        [this, run](GraphicsFrame&& payload, const unsigned int sourceIndex) {
+        [this, run](GraphicsFrame&& payload, const GocatorFrameCaptureFacts& captureFacts,
+            const unsigned int sourceIndex) {
             if (!run->active.load(std::memory_order_acquire)
                 || run->cancelled.load(std::memory_order_acquire)) {
                 return;
@@ -451,6 +453,15 @@ void GocatorSourceController::rebuildGraphicsStream(const std::shared_ptr<Acquis
             DeviceFrame frame;
             frame.payload = std::move(payload);
             frame.frameSeq = _frameSeq.fetch_add(1, std::memory_order_relaxed);
+            const DeviceFrameFieldDictionary dictionary = gocatorFrameFieldDictionary();
+            std::string metadataError;
+            if (!gocatorBuildFrameMetadata(captureFacts, dictionary, &frame.metadata,
+                    &metadataError)) {
+                Gocator::syslog("Gocator frame metadata could not be built: " + metadataError,
+                    true);
+                return;
+            }
+            frame.frameFieldDictionary = dictionary;
             (*consumer)(std::move(frame), sourceIndex);
             noteAcquisitionFrame(run->generation);
         },
@@ -487,6 +498,10 @@ void GocatorSourceController::setFrameContextSource(std::shared_ptr<GraphicsFram
     if (_gocator && standbyRun) {
         rebuildGraphicsStream(standbyRun);
     }
+}
+
+DeviceFrameFieldDictionary GocatorSourceController::frameFieldDictionary() const {
+    return gocatorFrameFieldDictionary();
 }
 
 void GocatorSourceController::registerCallbacks() {

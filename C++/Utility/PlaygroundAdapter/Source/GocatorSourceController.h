@@ -2,6 +2,7 @@
 #include "DeviceRuntime/Contract/AbstractSourceController.h"
 #include "Gocator.h"
 #include "DeviceRuntime/Contract/DeviceConnectionControl.h"
+#include "DeviceRuntime/Contract/DeviceFrameFieldDictionary.h"
 #include "DeviceRuntime/Contract/DeviceImageDiagnostics.h"
 #include "DeviceRuntime/Contract/DeviceParameterControl.h"
 #include "DeviceRuntime/Contract/FrameContextClient.h"
@@ -25,9 +26,10 @@ struct GocatorRangeRejection;
 struct GocatorImageRejection;
 
 class GocatorSourceController : public AbstractSourceController, public IDeviceParameterControl, public IDeviceConnectionControl,
-                                public IFrameContextClient {
+                                public IFrameContextClient, public IDeviceFrameFieldDictionary {
     Q_OBJECT
-    Q_INTERFACES(IDeviceParameterControl IDeviceConnectionControl IFrameContextClient)
+    Q_INTERFACES(IDeviceParameterControl IDeviceConnectionControl IFrameContextClient
+                 IDeviceFrameFieldDictionary)
 public:
     using ParameterCompletion = IDeviceParameterControl::Completion;
     using ChangeListener = IDeviceParameterControl::ChangeListener;
@@ -88,6 +90,8 @@ public:
 
     /** @brief Installs or clears the whole-frame context source used for subsequent acquisitions. */
     void setFrameContextSource(std::shared_ptr<GraphicsFrameContextSource> source) override;
+    /** @brief Copies the immutable Gocator frame field dictionary for the session. */
+    DeviceFrameFieldDictionary frameFieldDictionary() const override;
     /** @brief Copies frames dropped due to frame-context exhaustion or storage refusal in the current run. */
     [[nodiscard]] std::uint64_t droppedFrames() const noexcept;
 

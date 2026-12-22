@@ -91,6 +91,18 @@ struct GocatorFrameAnomalies {
     }
 };
 
+/**
+ * Capture-time facts extracted from one published dataset. Optional members are present only when
+ * the corresponding SDK fact exists; a present zero is a valid value.
+ */
+struct GocatorFrameCaptureFacts {
+    std::optional<std::uint64_t> stampFrameIndex;
+    std::optional<std::uint64_t> stampTimestampTicks;
+    bool hasDatasetId = false;
+    std::uint64_t datasetId = 0;
+    std::optional<std::uint64_t> controllerDeliverySequence;
+};
+
 class GocatorDataSetGraphicsFrameAdapter final
 {
 public:
@@ -108,10 +120,11 @@ public:
         GraphicsFrameContextSource& contextSource,
         GocatorRangeRejection& rejection,
         GocatorImageRejection* imageRejection = nullptr,
-        std::optional<std::uint64_t> frameIndex = std::nullopt,
+        std::optional<std::uint64_t> controllerSequence = std::nullopt,
         GraphicsFrameError* storageError = nullptr,
         const std::atomic<bool>* cancelled = nullptr,
-        GocatorFrameAnomalies* anomalies = nullptr) const;
+        GocatorFrameAnomalies* anomalies = nullptr,
+        GocatorFrameCaptureFacts* captureFacts = nullptr) const;
 
 private:
     [[nodiscard]] std::optional<GraphicsFrame> convertGraphicsFrame(
@@ -120,8 +133,9 @@ private:
         GraphicsFrameContextSource& contextSource,
         GocatorRangeRejection* rejection = nullptr,
         GocatorImageRejection* imageRejection = nullptr,
-        std::optional<std::uint64_t> frameIndex = std::nullopt,
+        std::optional<std::uint64_t> controllerSequence = std::nullopt,
         GraphicsFrameError* storageError = nullptr,
         const std::atomic<bool>* cancelled = nullptr,
-        GocatorFrameAnomalies* anomalies = nullptr) const;
+        GocatorFrameAnomalies* anomalies = nullptr,
+        GocatorFrameCaptureFacts* captureFacts = nullptr) const;
 };

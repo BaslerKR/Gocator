@@ -29,7 +29,7 @@ class GocatorGraphicsFrameStream::Impl final
 public:
     Impl(Gocator* gocator,
          std::shared_ptr<GraphicsFrameContextSource> contextSource,
-         GraphicsFrameCallback callback,
+         FrameCallback callback,
          RejectedRange rejectedRange,
          RejectedImage rejectedImage,
          StorageOutcome storageOutcome,
@@ -47,7 +47,7 @@ public:
 private:
     Gocator* _gocator = nullptr;
     std::shared_ptr<GraphicsFrameContextSource> _contextSource;
-    GraphicsFrameCallback _callback;
+    FrameCallback _callback;
     StorageOutcome _storageOutcome;
     std::shared_ptr<const std::atomic<bool>> _externalCancelled;
     std::atomic<bool> _localCancelled{false};
@@ -65,7 +65,7 @@ private:
 GocatorGraphicsFrameStream::Impl::Impl(
     Gocator* gocator,
     std::shared_ptr<GraphicsFrameContextSource> contextSource,
-    GraphicsFrameCallback callback,
+    FrameCallback callback,
     RejectedRange rejectedRange,
     RejectedImage rejectedImage,
     StorageOutcome storageOutcome,
@@ -97,11 +97,13 @@ GocatorGraphicsFrameStream::Impl::Impl(
                 GocatorRangeRejection rejection;
                 GocatorImageRejection imageRejection;
                 GocatorFrameAnomalies anomalies;
+                GocatorFrameCaptureFacts captureFacts;
                 GraphicsFrameError storageError = GraphicsFrameError::None;
                 const auto* activeCancel = _externalCancelled ? _externalCancelled.get() : &_localCancelled;
                 auto frame = _adapter.convertFrameWithRejection(
                     dataSet, gocatorGraphicsFrameRequest(), *_contextSource,
-                    rejection, &imageRejection, sequence, &storageError, activeCancel, &anomalies);
+                    rejection, &imageRejection, sequence, &storageError, activeCancel, &anomalies,
+                    &captureFacts);
                 if (storageError != GraphicsFrameError::None && _storageOutcome)
                 {
                     _storageOutcome(storageError);
@@ -137,7 +139,7 @@ GocatorGraphicsFrameStream::Impl::Impl(
                 }
                 if (frame.has_value())
                 {
-                    _callback(std::move(*frame), 0U);
+                    _callback(std::move(*frame), captureFacts, 0U);
                 }
             }
             catch (const std::exception& error)
@@ -166,7 +168,7 @@ GocatorGraphicsFrameStream::Impl::~Impl()
 GocatorGraphicsFrameStream::GocatorGraphicsFrameStream(
     Gocator* gocator,
     std::shared_ptr<GraphicsFrameContextSource> contextSource,
-    GraphicsFrameCallback callback,
+    FrameCallback callback,
     RejectedRange rejectedRange,
     RejectedImage rejectedImage,
     StorageOutcome storageOutcome,

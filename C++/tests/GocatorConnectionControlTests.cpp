@@ -2,6 +2,7 @@
 
 #include <GoPxLSdk/GoDataSet.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpImage.h>
+#include <GoPxLSdk/GoGdpMsg/GoGdpStamp.h>
 #include <kApi/Data/kArray2.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -20,9 +22,11 @@
 #include <vector>
 
 #include "Utility/PlaygroundAdapter/GocatorDataSetGraphicsFrameAdapter.h"
+#include "Utility/PlaygroundAdapter/Source/GocatorFrameMetadata.h"
 #include "Utility/PlaygroundAdapter/Source/GocatorSourceController.h"
 #include "DeviceRuntime/Contract/FrameContextClient.h"
 #include "DeviceRuntime/Contract/DeviceFrame.h"
+#include "DeviceRuntime/Contract/DeviceFrameFieldDictionary.h"
 #include "Internal/GocatorSdkRuntime.h"
 #include "engine/GraphicsFrameContext.h"
 
@@ -49,6 +53,21 @@ public:
         auto image = monoPixel();
         image->pixelFormat = GoPxLSdk::GoGdpPixelFormat::Null_Format;
         return image;
+    }
+
+    template <typename Message>
+    static void setDataSetId(Message& message, const k64u id)
+    {
+        message.attributes.dataSetId = id;
+    }
+
+    static std::shared_ptr<GoPxLSdk::GoGdpStamp> stamp(const k64u frameIndex,
+                                                      const k64u timestamp)
+    {
+        auto stamp = std::make_shared<GoPxLSdk::GoGdpStamp>();
+        stamp->frameIndex = frameIndex;
+        stamp->timestamp = timestamp;
+        return stamp;
     }
 };
 
@@ -198,6 +217,7 @@ private slots:
     void singleCompletesPromptlyAfterStorageRefusal();
     void singleKeepsFirstRefusalFromItsOwnRun();
     void frameAnomaliesReachTheDiagnosticSinks();
+    void frameMetadataDistinguishesCaptureFacts();
     void cancellationOrStopReleasesOpenBuilder();
     void stopAndRearmIgnoresLateCallbackFromOldRun();
     void frameConsumerClearRetainsEnteredInvocation();
@@ -1558,6 +1578,128 @@ void GocatorConnectionControlTests::frameAnomaliesReachTheDiagnosticSinks()
 
     controller.stop();
     gocator.notifyStatusForTest(Gocator::GrabbingStatus, false);
+}
+
+void GocatorConnectionControlTests::frameMetadataDistinguishesCaptureFacts()
+{
+    std::optional<DeviceFrame> retained;
+    DeviceFrameFieldDictionary providedDictionary;
+    {
+        Gocator gocator;
+        GocatorSourceController controller(&gocator);
+        std::atomic<bool> grabbing{false};
+        bindSyntheticGocator(controller, grabbing);
+        auto source = std::make_shared<ScriptedContextSource>();
+        controller.setFrameContextSource(source);
+
+        auto* provider = qobject_cast<IDeviceFrameFieldDictionary*>(&controller);
+        QVERIFY(provider != nullptr);
+        providedDictionary = provider->frameFieldDictionary();
+        QVERIFY(deviceFrameFieldDictionaryValid(providedDictionary));
+        QCOMPARE(QString::fromStdString(providedDictionary.packageId()), QStringLiteral("gocator"));
+        QCOMPARE(providedDictionary.revision(), std::uint32_t{2});
+        QVERIFY(providedDictionary.find(deviceFrameFieldCaptureFrameId) != nullptr);
+        QVERIFY(providedDictionary.find(deviceFrameFieldCaptureTimestampTicks) != nullptr);
+        QVERIFY(providedDictionary.find("gocator.datasetId") != nullptr);
+        QVERIFY(providedDictionary.find("gocator.deliverySequence") != nullptr);
+
+        struct Delivered
+        {
+            DeviceFrame frame;
+            unsigned int sourceIndex = 0;
+        };
+        std::vector<Delivered> frames;
+        controller.setFrameConsumer([&frames](DeviceFrame&& frame, unsigned sourceIndex) {
+            frames.push_back(Delivered{std::move(frame), sourceIndex});
+        });
+
+        const auto live = awaitState(controller, [&](auto done) {
+            return controller.requestLiveStart(controller.currentConnectionId(9), done);
+        });
+        QCOMPARE(live.error, DeviceConnectionError::None);
+        gocator.notifyStatusForTest(Gocator::GrabbingStatus, true);
+
+        // A stamp carries the sensor frame index and raw timestamp; the dataset identifier and
+        // controller delivery counter stay separate facts.
+        GoPxLSdk::GoDataSet stamped;
+        stamped.Add(GoGdpMsgTests::stamp(42, 987654321));
+        auto stampedImage = GoGdpMsgTests::monoPixel();
+        GoGdpMsgTests::setDataSetId(*stampedImage, 9U);
+        stamped.Add(stampedImage);
+        gocator.receiveDataForTest(stamped);
+        QCOMPARE(frames.size(), std::size_t{1});
+        QCOMPARE(frames[0].sourceIndex, 0U);
+        QCOMPARE(frames[0].frame.frameSeq, std::uint64_t{0});
+        QVERIFY(frames[0].frame.frameFieldDictionary.same(providedDictionary));
+        DeviceFrameMetadataReader reader;
+        QVERIFY(DeviceFrameMetadataReader::open(
+            frames[0].frame.metadata, frames[0].frame.frameFieldDictionary, &reader));
+        std::uint64_t value = 0;
+        QVERIFY(reader.readUInt64(deviceFrameFieldCaptureFrameId, &value));
+        QCOMPARE(value, std::uint64_t{42});
+        QVERIFY(reader.readUInt64(deviceFrameFieldCaptureTimestampTicks, &value));
+        QCOMPARE(value, std::uint64_t{987654321});
+        QVERIFY(reader.readUInt64("gocator.datasetId", &value));
+        QCOMPARE(value, std::uint64_t{9});
+        QVERIFY(reader.readUInt64("gocator.deliverySequence", &value));
+        QCOMPARE(value, std::uint64_t{0});
+        QCOMPARE(frames[0].frame.payload.metadata().frameId, std::string("42"));
+
+        // Without a stamp the sensor frame index and timestamp are absent; the dataset identifier
+        // remains a vendor fact and the legacy GraphicsFrame frameId keeps its dataset fallback.
+        GoPxLSdk::GoDataSet unstamped;
+        auto unstampedImage = GoGdpMsgTests::monoPixel();
+        GoGdpMsgTests::setDataSetId(*unstampedImage, 11U);
+        unstamped.Add(unstampedImage);
+        gocator.receiveDataForTest(unstamped);
+        QCOMPARE(frames.size(), std::size_t{2});
+        QCOMPARE(frames[1].frame.frameSeq, std::uint64_t{1});
+        QVERIFY(frames[1].frame.frameFieldDictionary.same(providedDictionary));
+        QVERIFY(DeviceFrameMetadataReader::open(
+            frames[1].frame.metadata, frames[1].frame.frameFieldDictionary, &reader));
+        QVERIFY(!reader.contains(deviceFrameFieldCaptureFrameId));
+        QVERIFY(!reader.contains(deviceFrameFieldCaptureTimestampTicks));
+        QVERIFY(reader.readUInt64("gocator.datasetId", &value));
+        QCOMPARE(value, std::uint64_t{11});
+        QVERIFY(reader.readUInt64("gocator.deliverySequence", &value));
+        QCOMPARE(value, std::uint64_t{1});
+        QCOMPARE(frames[1].frame.payload.metadata().frameId, std::string("11"));
+
+        // Present zero values stay present rather than being treated as missing.
+        GoPxLSdk::GoDataSet zero;
+        zero.Add(GoGdpMsgTests::stamp(0, 0));
+        zero.Add(GoGdpMsgTests::monoPixel());
+        gocator.receiveDataForTest(zero);
+        QCOMPARE(frames.size(), std::size_t{3});
+        QCOMPARE(frames[2].frame.frameSeq, std::uint64_t{2});
+        QVERIFY(DeviceFrameMetadataReader::open(
+            frames[2].frame.metadata, frames[2].frame.frameFieldDictionary, &reader));
+        QVERIFY(reader.readUInt64(deviceFrameFieldCaptureFrameId, &value));
+        QCOMPARE(value, std::uint64_t{0});
+        QVERIFY(reader.readUInt64(deviceFrameFieldCaptureTimestampTicks, &value));
+        QCOMPARE(value, std::uint64_t{0});
+        QVERIFY(reader.readUInt64("gocator.datasetId", &value));
+        QCOMPARE(value, std::uint64_t{0});
+        QVERIFY(reader.readUInt64("gocator.deliverySequence", &value));
+        QCOMPARE(value, std::uint64_t{2});
+
+        retained = std::move(frames.front().frame);
+        controller.stop();
+        gocator.notifyStatusForTest(Gocator::GrabbingStatus, false);
+    }
+
+    // The metadata block and immutable dictionary snapshot remain valid after the controller is
+    // destroyed and the source dataset is gone.
+    QVERIFY(retained.has_value());
+    QVERIFY(!retained->metadata.empty());
+    QVERIFY(deviceFrameFieldDictionaryValid(retained->frameFieldDictionary));
+    QVERIFY(retained->frameFieldDictionary.same(providedDictionary));
+    DeviceFrameMetadataReader retainedReader;
+    QVERIFY(DeviceFrameMetadataReader::open(
+        retained->metadata, retained->frameFieldDictionary, &retainedReader));
+    std::uint64_t value = 0;
+    QVERIFY(retainedReader.readUInt64(deviceFrameFieldCaptureFrameId, &value));
+    QCOMPARE(value, std::uint64_t{42});
 }
 
 void GocatorConnectionControlTests::cancellationOrStopReleasesOpenBuilder()

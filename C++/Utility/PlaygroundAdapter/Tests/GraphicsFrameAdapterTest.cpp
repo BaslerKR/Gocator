@@ -211,6 +211,13 @@ public:
         message.frameIndex = frameIndex;
     }
 
+    static void setStamp(GoPxLSdk::GoGdpStamp& message, const k64u frameIndex,
+                         const k64u timestamp)
+    {
+        message.frameIndex = frameIndex;
+        message.timestamp = timestamp;
+    }
+
     static void setImage(GoPxLSdk::GoGdpImage& message,
                          const k32u width,
                          const k32u height,
@@ -471,6 +478,13 @@ std::shared_ptr<GoPxLSdk::GoGdpStamp> stamp(const k64u frameIndex)
 {
     auto value = std::make_shared<GoPxLSdk::GoGdpStamp>();
     GoGdpMsgTests::setStamp(*value, frameIndex);
+    return value;
+}
+
+std::shared_ptr<GoPxLSdk::GoGdpStamp> stamp(const k64u frameIndex, const k64u timestamp)
+{
+    auto value = std::make_shared<GoPxLSdk::GoGdpStamp>();
+    GoGdpMsgTests::setStamp(*value, frameIndex, timestamp);
     return value;
 }
 
@@ -1523,6 +1537,76 @@ int main()
         };
         assert(overflowOf(GraphicsImageFailure::UnsupportedFormat) == 2U);
         assert(overflowOf(GraphicsImageFailure::ExtentOverflow) == 2U);
+    }
+
+    // Capture facts distinguish the sensor stamp frame index and timestamp from the GDP dataset
+    // identifier and the controller delivery sequence. Absent facts stay absent and valid zero
+    // values remain present.
+    {
+        GraphicsFrameRequest imageRequest;
+        imageRequest.components = GraphicsFrameComponent::Image;
+
+        GoPxLSdk::GoDataSet stamped;
+        stamped.Add(stamp(42, 987654321));
+        auto stampedImage = std::make_shared<GoPxLSdk::GoGdpImage>();
+        GoGdpMsgTests::setImage(*stampedImage, 1, 1, GoPxLSdk::GoGdpPixelFormat::Mono8,
+            std::vector<k8u>{7});
+        GoGdpMsgTests::setDataSetId(*stampedImage, 9U);
+        stamped.Add(stampedImage);
+        GocatorFrameCaptureFacts facts;
+        facts.datasetId = 999;
+        facts.hasDatasetId = true;
+        facts.stampFrameIndex = 999;
+        facts.stampTimestampTicks = 999;
+        facts.controllerDeliverySequence = 999;
+        const auto convertedStamped = adapter.convertFrameWithRejection(
+            stamped, imageRequest, localSource, rejection, nullptr, 5U, nullptr, nullptr, nullptr,
+            &facts);
+        assert(convertedStamped.has_value());
+        assert(facts.stampFrameIndex && *facts.stampFrameIndex == 42U);
+        assert(facts.stampTimestampTicks && *facts.stampTimestampTicks == 987654321U);
+        assert(facts.hasDatasetId && facts.datasetId == 9U);
+        assert(facts.controllerDeliverySequence && *facts.controllerDeliverySequence == 5U);
+
+        GoPxLSdk::GoDataSet unstamped;
+        auto unstampedImage = std::make_shared<GoPxLSdk::GoGdpImage>();
+        GoGdpMsgTests::setImage(*unstampedImage, 1, 1, GoPxLSdk::GoGdpPixelFormat::Mono8,
+            std::vector<k8u>{8});
+        GoGdpMsgTests::setDataSetId(*unstampedImage, 11U);
+        unstamped.Add(unstampedImage);
+        const auto convertedUnstamped = adapter.convertFrameWithRejection(
+            unstamped, imageRequest, localSource, rejection, nullptr, 0U, nullptr, nullptr, nullptr,
+            &facts);
+        assert(convertedUnstamped.has_value());
+        assert(!facts.stampFrameIndex && !facts.stampTimestampTicks);
+        assert(facts.hasDatasetId && facts.datasetId == 11U);
+        assert(facts.controllerDeliverySequence && *facts.controllerDeliverySequence == 0U);
+        assert(convertedUnstamped->metadata().frameId == "11");
+
+        GoPxLSdk::GoDataSet zeroStamped;
+        zeroStamped.Add(stamp(0, 0));
+        auto zeroImage = std::make_shared<GoPxLSdk::GoGdpImage>();
+        GoGdpMsgTests::setImage(*zeroImage, 1, 1, GoPxLSdk::GoGdpPixelFormat::Mono8,
+            std::vector<k8u>{9});
+        zeroStamped.Add(zeroImage);
+        const auto convertedZero = adapter.convertFrameWithRejection(
+            zeroStamped, imageRequest, localSource, rejection, nullptr, std::nullopt, nullptr,
+            nullptr, nullptr, &facts);
+        assert(convertedZero.has_value());
+        assert(facts.stampFrameIndex && *facts.stampFrameIndex == 0U);
+        assert(facts.stampTimestampTicks && *facts.stampTimestampTicks == 0U);
+        assert(facts.hasDatasetId && facts.datasetId == 0U);
+        assert(!facts.controllerDeliverySequence);
+
+        // A failed conversion clears any stale facts rather than exposing the previous dataset.
+        facts.datasetId = 123;
+        facts.hasDatasetId = true;
+        facts.stampFrameIndex = 123;
+        assert(!adapter.convertFrameWithRejection(
+            empty, imageRequest, localSource, rejection, nullptr, 4U, nullptr, nullptr, nullptr,
+            &facts).has_value());
+        assert(!facts.stampFrameIndex && !facts.stampTimestampTicks);
+        assert(!facts.hasDatasetId && !facts.controllerDeliverySequence);
     }
 
     return 0;
