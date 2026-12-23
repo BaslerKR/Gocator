@@ -15,6 +15,7 @@
 #include "Gocator.h"
 #include "Internal/GocatorSelection.h"
 
+#include <algorithm>
 #include <cctype>
 #include <map>
 #include <string>
@@ -26,23 +27,60 @@ namespace gocator_catalog
 /** One device per target endpoint; later duplicates only fill in missing model/serial/virtual. */
 inline std::vector<Gocator::DeviceInfo> normalizedDevices(const std::vector<Gocator::DeviceInfo>& devices)
 {
-    std::vector<Gocator::DeviceInfo> uniqueDevices;
-    uniqueDevices.reserve(devices.size());
-    std::map<std::string, std::size_t> reported;
-    for (const auto& device : devices) {
-        if (device.controlPort == 0) continue;
-        const std::string targetId = gocator::targetIdForDevice(device);
-        const auto [entry, inserted] = reported.emplace(targetId, uniqueDevices.size());
-        if (inserted) {
-            uniqueDevices.push_back(device);
-            continue;
+    // One sensor can announce itself on the legacy default port beside its GoPxL
+    // port. The default-port endpoint serves no resource data on such sensors
+    // (reads fail and no notifications arrive), so that pair is one device on the
+    // non-default endpoint. Any other combination stays separate endpoints.
+    std::map<std::string, std::uint16_t> pairedPort;
+    {
+        std::map<std::string, std::vector<std::uint16_t>> portsByAddress;
+        for (const auto& device : devices) {
+            if (device.controlPort == 0) continue;
+            auto& ports = portsByAddress[device.address];
+            if (std::find(ports.begin(), ports.end(), device.controlPort) == ports.end())
+                ports.push_back(device.controlPort);
         }
-        auto& existing = uniqueDevices[entry->second];
+        for (const auto& [address, ports] : portsByAddress) {
+            if (ports.size() == 2
+                && (ports.front() == gocator::kDefaultControlPort
+                    || ports.back() == gocator::kDefaultControlPort)) {
+                pairedPort[address] = ports.front() == gocator::kDefaultControlPort
+                    ? ports.back() : ports.front();
+            }
+        }
+    }
+
+    const auto fillMissing = [](Gocator::DeviceInfo& existing, const Gocator::DeviceInfo& device) {
         if (existing.model.empty() && !device.model.empty()) existing.model = device.model;
         if ((existing.serial.empty() || existing.serial == "0")
             && !device.serial.empty() && device.serial != "0")
             existing.serial = device.serial;
         if (existing.isVirtual && !device.isVirtual) existing.isVirtual = false;
+    };
+
+    std::vector<Gocator::DeviceInfo> uniqueDevices;
+    uniqueDevices.reserve(devices.size());
+    std::map<std::string, std::size_t> reported;
+    for (const auto& device : devices) {
+        if (device.controlPort == 0) continue;
+        const auto paired = pairedPort.find(device.address);
+        const std::string key = paired != pairedPort.end()
+            ? gocator::targetIdForEndpoint(device.address, paired->second)
+            : gocator::targetIdForDevice(device);
+        const auto [entry, inserted] = reported.emplace(key, uniqueDevices.size());
+        if (inserted) {
+            uniqueDevices.push_back(device);
+            continue;
+        }
+        auto& existing = uniqueDevices[entry->second];
+        if (paired == pairedPort.end()) {
+            fillMissing(existing, device);
+            continue;
+        }
+        // The non-default paired endpoint carries the merged entry.
+        Gocator::DeviceInfo preferred = existing.controlPort == paired->second ? existing : device;
+        fillMissing(preferred, existing.controlPort == paired->second ? device : existing);
+        existing = std::move(preferred);
     }
     return uniqueDevices;
 }

@@ -2,6 +2,7 @@
 
 #include "GocatorTypes.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <optional>
@@ -53,17 +54,22 @@ template<class Device>
 [[nodiscard]] GocatorCachedControlPort controlPortForTarget(
     const std::vector<Device>& devices, const std::string& address)
 {
-    for (const auto& device : devices) {
-        if (device.address == address && device.controlPort == kDefaultControlPort)
-            return {kDefaultControlPort, false};
-    }
-    std::uint16_t first = 0;
+    std::vector<std::uint16_t> ports;
     for (const auto& device : devices) {
         if (device.address != address || device.controlPort == 0) continue;
-        if (first == 0) first = device.controlPort;
-        else if (first != device.controlPort) return {0, true};
+        if (std::find(ports.begin(), ports.end(), device.controlPort) == ports.end())
+            ports.push_back(device.controlPort);
     }
-    return {first == 0 ? kDefaultControlPort : first, false};
+    if (ports.empty()) return {kDefaultControlPort, false};
+    if (ports.size() == 1) return {ports.front(), false};
+    // One sensor can announce the legacy default port beside its GoPxL port; the
+    // default-port endpoint serves no resource data there, so the pair resolves
+    // to the non-default port. Any wider choice stays ambiguous.
+    if (ports.size() == 2
+        && (ports.front() == kDefaultControlPort || ports.back() == kDefaultControlPort)) {
+        return {ports.front() == kDefaultControlPort ? ports.back() : ports.front(), false};
+    }
+    return {0, true};
 }
 
 }

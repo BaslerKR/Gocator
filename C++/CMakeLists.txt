@@ -296,7 +296,6 @@ if(GOCATOR_BUILD_PLAYGROUND_PLUGIN)
         DESCRIPTION "Discover and configure Gocator sensors, and acquire profile and surface data."
         SOURCES
             Utility/PlaygroundAdapter/Plugin/GocatorPlugin.cpp
-            Utility/PlaygroundAdapter/Plugin/GocatorSystemParameters.h
             Utility/PlaygroundAdapter/GocatorParameterTree.cpp
         LIBRARIES Gocator::PlaygroundAdapter
         RUNTIME_FILES ${gopxl_runtime_files}

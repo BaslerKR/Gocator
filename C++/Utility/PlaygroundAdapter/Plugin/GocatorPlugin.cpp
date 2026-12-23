@@ -5,7 +5,6 @@
 #include "GocatorCatalog.h"
 #include "GocatorDataSetGraphicsFrameAdapter.h"
 #include "GocatorParameterTree.h"
-#include "GocatorSystemParameters.h"
 
 #include <GoPxLSdk/GoDataSet.h>
 #include <GoPxLSdk/GoJson.h>
@@ -81,11 +80,15 @@ protected:
         // Subscribe before declaring: a change during the declarations is then queued as a
         // refresh instead of being missed, and the vendor cache stays current from here on.
         std::string subscribeError;
-        if (!m_sensor->subscribeToParameterChanges(
+        const bool subscribed = m_sensor->subscribeToParameterChanges(
                 [this](const Gocator::ParameterTarget target) { onResourceChanged(target); },
-                [this] { onDisconnected(); }, &subscribeError)) {
+                [this] { onDisconnected(); }, &subscribeError);
+        m_subscriptionError = subscribeError;
+        if (!subscribeError.empty()) {
             log(LogLevel::Warning,
-                "Gocator parameter change notifications are unavailable: " + subscribeError);
+                "Gocator parameter change notifications are unavailable for: " + subscribeError);
+        } else if (!subscribed) {
+            log(LogLevel::Warning, "Gocator parameter change notifications are unavailable.");
         }
 
         refreshScope(Gocator::ParameterTarget::Scanner);
@@ -119,6 +122,7 @@ protected:
     void start(CaptureMode) override
     {
         if (!m_sensor) throw DeviceError("The Gocator is not open.", DeviceErrorKind::Unavailable);
+        retrySubscriptions("capture start");
         m_grabCallbackId = m_sensor->registerGrabCallback(
             [this](const GoPxLSdk::GoDataSet& dataSet, std::size_t) { onDataSet(dataSet); });
         bool started = false;
@@ -138,7 +142,7 @@ protected:
                               m_sensor->isOpened() ? DeviceErrorKind::Busy : DeviceErrorKind::Unavailable);
         }
         m_grabbing = true;
-        parameterChanged(gocator_system::kParameterNames.runningState, "System");
+        parameterChanged("runningState", "System");
         watchCapture(++m_capture, m_datasets.load(std::memory_order_acquire));
     }
 
@@ -156,7 +160,7 @@ protected:
         }
         m_grabbing = false;
         deregisterGrabCallback();
-        parameterChanged(gocator_system::kParameterNames.runningState, "System");
+        parameterChanged("runningState", "System");
         if (!error.empty()) throw DeviceError(error, DeviceErrorKind::Failed);
     }
 
@@ -176,7 +180,7 @@ private:
     void declareSystemParameters()
     {
         Parameter running;
-        running.name = gocator_system::kParameterNames.runningState;
+        running.name = "runningState";
         running.type = ParameterType::Choice;
         running.displayName = "Running state";
         running.group = {"System"};
@@ -197,7 +201,7 @@ private:
             });
 
         Parameter quick;
-        quick.name = gocator_system::kParameterNames.quickEditEnabled;
+        quick.name = "quickEditEnabled";
         quick.type = ParameterType::Boolean;
         quick.displayName = "Quick edit";
         quick.description = "Suppresses recalculation of existing scan data while editing configuration.";
@@ -261,6 +265,23 @@ private:
         return leaf == scope->second.end() ? nullptr : &leaf->second;
     }
 
+    // Device thread only: retries subscriptions that could not be established at
+    // open, and logs only when the set of missing subscriptions changes.
+    void retrySubscriptions(const char* occasion)
+    {
+        if (!m_sensor || !m_accepting.load(std::memory_order_acquire)) return;
+        std::string error;
+        if (m_sensor->retryParameterSubscriptions(&error)) {
+            m_subscriptionError.clear();
+            return;
+        }
+        if (!error.empty() && error != m_subscriptionError) {
+            log(LogLevel::Warning,
+                std::string("Gocator parameter subscriptions are still unavailable (") + occasion + "): " + error);
+            m_subscriptionError = std::move(error);
+        }
+    }
+
     void scheduleRetryIfEmpty(const Gocator::ParameterTarget target)
     {
         if (m_leaves[target].empty() && m_accepting.load(std::memory_order_acquire)) {
@@ -281,6 +302,9 @@ private:
      */
     void refreshScope(const Gocator::ParameterTarget target)
     {
+        // Runs on the device thread (directly from open() or via runLater): a resource
+        // that could not be subscribed at open may be observable by the next refresh.
+        retrySubscriptions("parameter refresh");
         const std::string scope = scopeName(target);
         std::map<std::string, gocator::ParameterLeaf> fresh;
         try {
@@ -391,8 +415,11 @@ private:
         // Vendor thread, under a vendor lock: only queue the refresh for the device thread.
         if (!m_accepting.load(std::memory_order_acquire)) return;
         if (target == Gocator::ParameterTarget::System) {
-            parameterChanged(gocator_system::kParameterNames.runningState, "System");
-            parameterChanged(gocator_system::kParameterNames.quickEditEnabled, "System");
+            parameterChanged("runningState", "System");
+            parameterChanged("quickEditEnabled", "System");
+            // A System notification proves the sensor answers; subscriptions still
+            // missing (for example Scanner while stopped at open) may work now.
+            runLater([this] { retrySubscriptions("system notification"); });
             return;
         }
         const std::uint32_t bit = target == Gocator::ParameterTarget::Scanner ? 1U : 2U;
@@ -475,6 +502,8 @@ private:
     std::atomic<bool> m_accepting{false};
     std::atomic<std::uint32_t> m_refreshPending{0};
     std::atomic<std::uint64_t> m_datasets{0};
+    /** Last reported subscription failure text; device thread only. */
+    std::string m_subscriptionError;
     std::uint64_t m_capture = 0;
     bool m_grabbing = false;
     Gocator::CallbackId m_grabCallbackId = 0;

@@ -27,7 +27,7 @@ private slots:
     void unknownControlPortUsesDefault();
     void ambiguousControlPortIsRejected();
     void targetIdEncodingAndParsing();
-    void controlPortSelectionSkipsZeroAndPrefersDefault();
+    void controlPortSelectionSkipsZeroAndPrefersPairedPort();
     void systemStartOwnershipTracksOnlyConfirmedStarts();
     void discoveryEligibilityRequiresUsablePorts();
 };
@@ -225,7 +225,7 @@ void GocatorSelectionTests::targetIdEncodingAndParsing()
     }
 }
 
-void GocatorSelectionTests::controlPortSelectionSkipsZeroAndPrefersDefault()
+void GocatorSelectionTests::controlPortSelectionSkipsZeroAndPrefersPairedPort()
 {
     const std::vector<Gocator::DeviceInfo> emulator{
         {"192.168.0.139", "5512", "153472", false, 0},
@@ -235,14 +235,32 @@ void GocatorSelectionTests::controlPortSelectionSkipsZeroAndPrefersDefault()
     QCOMPARE(selected.port, std::uint16_t{4400});
     QVERIFY(!selected.ambiguous);
 
-    const std::vector<Gocator::DeviceInfo> withDefault{
+    // The emulator announces the same sensor on the legacy default port and on
+    // 4400; the default-port endpoint serves no resource data, so the pair
+    // resolves to 4400 in either discovery order.
+    const std::vector<Gocator::DeviceInfo> paired{
+        {"192.168.0.139", "", "0", true, gocator::kDefaultControlPort},
+        {"192.168.0.139", "", "0", true, 4400},
+    };
+    const auto preferred = gocator::controlPortForTarget(paired, "192.168.0.139");
+    QCOMPARE(preferred.port, std::uint16_t{4400});
+    QVERIFY(!preferred.ambiguous);
+    const std::vector<Gocator::DeviceInfo> pairedReversed{
+        {"192.168.0.139", "", "0", true, 4400},
+        {"192.168.0.139", "", "0", true, gocator::kDefaultControlPort},
+    };
+    const auto preferredReversed = gocator::controlPortForTarget(pairedReversed, "192.168.0.139");
+    QCOMPARE(preferredReversed.port, std::uint16_t{4400});
+    QVERIFY(!preferredReversed.ambiguous);
+
+    const std::vector<Gocator::DeviceInfo> wider{
         {"192.168.0.139", "", "0", true, 4400},
         {"192.168.0.139", "", "0", true, 4500},
-        {"192.168.0.139", "", "0", true, 3600},
+        {"192.168.0.139", "", "0", true, gocator::kDefaultControlPort},
     };
-    const auto preferred = gocator::controlPortForTarget(withDefault, "192.168.0.139");
-    QCOMPARE(preferred.port, gocator::kDefaultControlPort);
-    QVERIFY(!preferred.ambiguous);
+    const auto widerSelection = gocator::controlPortForTarget(wider, "192.168.0.139");
+    QVERIFY(widerSelection.ambiguous);
+    QCOMPARE(widerSelection.port, std::uint16_t{0});
 }
 
 void GocatorSelectionTests::systemStartOwnershipTracksOnlyConfirmedStarts()

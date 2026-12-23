@@ -210,6 +210,7 @@ struct Gocator::Impl
     std::size_t scannerListenerId = 0;
     std::size_t sensorListenerId = 0;
     std::size_t systemListenerId = 0;
+    bool disconnectHandlerInstalled = false;
 
     void notifyResourceChanged(ParameterTarget target)
     {
@@ -248,6 +249,71 @@ struct Gocator::Impl
         acceptingNotifications.store(true, std::memory_order_release);
     }
 
+    [[nodiscard]] static std::string joinSubscriptionFailures(const std::vector<std::string>& failures)
+    {
+        std::string joined;
+        for (const auto& failure : failures) {
+            if (!joined.empty()) joined += "; ";
+            joined += failure;
+        }
+        return joined;
+    }
+
+    bool installDisconnectHandler(std::vector<std::string>& failures)
+    {
+        try {
+            connection->system().SetDisconnectHandler([this] { notifyDisconnected(); });
+            disconnectHandlerInstalled = true;
+            return true;
+        } catch (const std::exception& e) {
+            failures.push_back("disconnect handler: " + std::string(e.what()));
+        } catch (...) {
+            failures.push_back("disconnect handler: unknown error");
+        }
+        disconnectHandlerInstalled = false;
+        return false;
+    }
+
+    // Subscribes one resource on its own: a failure is recorded by name and never
+    // removes the subscriptions that already succeeded.
+    void subscribeResource(const ParameterTarget target, std::vector<std::string>& failures)
+    {
+        std::shared_ptr<GoPxLSdk::GoResource>* slot = nullptr;
+        std::size_t* listenerId = nullptr;
+        const char* name = "";
+        switch (target) {
+        case ParameterTarget::Scanner:
+            name = "Scanner"; slot = &subscribedScanner; listenerId = &scannerListenerId; break;
+        case ParameterTarget::Sensor:
+            name = "Sensor"; slot = &subscribedSensor; listenerId = &sensorListenerId; break;
+        case ParameterTarget::System:
+            name = "System"; slot = &subscribedSystem; listenerId = &systemListenerId; break;
+        }
+        std::string path;
+        try {
+            path = target == ParameterTarget::Scanner ? getScannerPath()
+                : target == ParameterTarget::Sensor ? getSensorPath() : "/system";
+            auto& system = connection->system();
+            auto& client = system.Client();
+            *slot = system.Resource(path);
+            (*slot)->Subscribe();
+            *listenerId = client.AddNotificationListener(path,
+                [this, target](const std::shared_ptr<GoPxLSdk::GoNotificationResponse>&) {
+                    notifyResourceChanged(target);
+                });
+        } catch (const std::exception& e) {
+            failures.push_back(std::string(name) + " (" + path + "): " + e.what());
+            if (*slot) { try { (*slot)->Unsubscribe(); } catch (...) {} }
+            slot->reset();
+            *listenerId = 0;
+        } catch (...) {
+            failures.push_back(std::string(name) + " (" + path + "): unknown error");
+            if (*slot) { try { (*slot)->Unsubscribe(); } catch (...) {} }
+            slot->reset();
+            *listenerId = 0;
+        }
+    }
+
     bool subscribeToParameterChanges(std::function<void(ParameterTarget)> onChange,
         std::function<void()> onDisconnect, std::string* error)
     {
@@ -264,49 +330,40 @@ struct Gocator::Impl
             disconnectCallback = std::move(onDisconnect);
             acceptingNotifications.store(true, std::memory_order_release);
         }
-        try {
-            auto& system = connection->system();
-            auto& client = system.Client();
-            const std::string scannerPath = getScannerPath();
-            const std::string sensorPath = getSensorPath();
-            subscribedScanner = system.Resource(scannerPath);
-            subscribedScanner->Subscribe();
-            scannerListenerId = client.AddNotificationListener(scannerPath,
-                [this](const std::shared_ptr<GoPxLSdk::GoNotificationResponse>&) {
-                    notifyResourceChanged(ParameterTarget::Scanner);
-                });
-            subscribedSensor = system.Resource(sensorPath);
-            subscribedSensor->Subscribe();
-            sensorListenerId = client.AddNotificationListener(sensorPath,
-                [this](const std::shared_ptr<GoPxLSdk::GoNotificationResponse>&) {
-                    notifyResourceChanged(ParameterTarget::Sensor);
-                });
-            system.SetDisconnectHandler([this] { notifyDisconnected(); });
-            // Best effort: not every firmware exposes "/system" as observable. The System
-            // parameters are read live from GoSystem anyway; a notification only refreshes them.
-            try {
-                subscribedSystem = system.Resource("/system");
-                subscribedSystem->Subscribe();
-                systemListenerId = client.AddNotificationListener("/system",
-                    [this](const std::shared_ptr<GoPxLSdk::GoNotificationResponse>&) {
-                        notifyResourceChanged(ParameterTarget::System);
-                    });
-            } catch (...) {
-                subscribedSystem.reset();
-                systemListenerId = 0;
-            }
-        } catch (const std::exception& e) {
-            if (error) *error = e.what();
-            syslog("Gocator parameter subscription failed: " + std::string(e.what()), true);
-            unsubscribeFromParameterChanges();
-            return false;
-        } catch (...) {
-            if (error) *error = "Gocator parameter subscription failed.";
-            syslog("Gocator parameter subscription failed with an unknown error.", true);
-            unsubscribeFromParameterChanges();
+        // Each subscription stands alone: a resource that cannot be observed right
+        // now (for example while the sensor is stopped) must not remove the others,
+        // and the disconnect handler is installed independently of all of them.
+        std::vector<std::string> failures;
+        const bool disconnectReady = installDisconnectHandler(failures);
+        subscribeResource(ParameterTarget::Scanner, failures);
+        subscribeResource(ParameterTarget::Sensor, failures);
+        subscribeResource(ParameterTarget::System, failures);
+        for (const auto& failure : failures)
+            syslog("Gocator parameter subscription unavailable: " + failure, true);
+        if (error) *error = joinSubscriptionFailures(failures);
+        return disconnectReady || scannerListenerId != 0 || sensorListenerId != 0 || systemListenerId != 0;
+    }
+
+    // Retries only the subscriptions still missing; safe to call repeatedly while opened.
+    bool retryParameterSubscriptions(std::string* error)
+    {
+        if (error) error->clear();
+        std::lock_guard<std::recursive_mutex> lock(controlMutex);
+        if (!isOpened.load() || !resources || !connection) {
+            if (error) *error = "Gocator is not connected.";
             return false;
         }
-        return true;
+        if (!acceptingNotifications.load(std::memory_order_acquire)) {
+            if (error) *error = "Gocator parameter subscriptions are not active.";
+            return false;
+        }
+        std::vector<std::string> failures;
+        if (!disconnectHandlerInstalled) installDisconnectHandler(failures);
+        if (scannerListenerId == 0) subscribeResource(ParameterTarget::Scanner, failures);
+        if (sensorListenerId == 0) subscribeResource(ParameterTarget::Sensor, failures);
+        if (systemListenerId == 0) subscribeResource(ParameterTarget::System, failures);
+        if (error) *error = joinSubscriptionFailures(failures);
+        return failures.empty();
     }
 
     void unsubscribeFromParameterChanges()
@@ -332,6 +389,7 @@ struct Gocator::Impl
             scannerListenerId = 0;
             sensorListenerId = 0;
             systemListenerId = 0;
+            disconnectHandlerInstalled = false;
             subscribedScanner.reset();
             subscribedSensor.reset();
             subscribedSystem.reset();
@@ -339,6 +397,7 @@ struct Gocator::Impl
         }
         auto& system = connection->system();
         try { system.SetDisconnectHandler(nullptr); } catch (...) {}
+        disconnectHandlerInstalled = false;
         auto& client = system.Client();
         // Removal blocks until an in-flight notification callback completes; that callback
         // only copies the (now cleared) subscription state, so it cannot deadlock with us.
@@ -1349,6 +1408,11 @@ bool Gocator::subscribeToParameterChanges(ResourceChangeCallback onChange, Disco
 void Gocator::unsubscribeFromParameterChanges()
 {
     _impl->unsubscribeFromParameterChanges();
+}
+
+bool Gocator::retryParameterSubscriptions(std::string* error)
+{
+    return _impl->retryParameterSubscriptions(error);
 }
 
 void Gocator::installSubscriptionCallbacksForTest(ResourceChangeCallback onChange, DisconnectCallback onDisconnect)

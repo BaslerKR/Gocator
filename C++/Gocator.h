@@ -214,13 +214,23 @@ public:
     using DisconnectCallback = std::function<void()>;
 
     /**
-     * @brief Subscribes the managed Scanner and Sensor resources so later reads see remote changes,
-     *        and registers change/disconnect callbacks for them. Call while opened.
-     * @return False with @p error set when the subscription could not be established; the
-     *         connection stays usable, only change notifications are missing.
+     * @brief Subscribes the managed Scanner, Sensor and System resources so later reads see remote
+     *        changes, and registers change/disconnect callbacks for them. Call while opened.
+     * @note Each subscription stands alone: a resource that cannot be observed right now is named
+     *       in @p error and skipped without removing the others or the disconnect handler.
+     * @return False only when neither the disconnect handler nor any resource subscription could
+     *         be established; @p error then names every failure. The connection stays usable,
+     *         only the named change notifications are missing until a retry succeeds.
      */
     bool subscribeToParameterChanges(ResourceChangeCallback onChange, DisconnectCallback onDisconnect = {},
         std::string* error = nullptr);
+    /**
+     * @brief Retries only the parameter subscriptions still missing after
+     *        subscribeToParameterChanges(). Call on the owning thread when a missing
+     *        resource may have become observable, for example at capture start.
+     * @return True when every subscription is established; @p error names the rest.
+     */
+    bool retryParameterSubscriptions(std::string* error = nullptr);
     /**
      * @brief Removes the subscriptions and callbacks and returns only after the last running
      *        notification or disconnect callback ended, so no callback can reach the caller

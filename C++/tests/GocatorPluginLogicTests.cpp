@@ -4,7 +4,6 @@
 #include "GocatorAnomalyWarnings.h"
 #include "GocatorCatalog.h"
 #include "GocatorParameterTree.h"
-#include "GocatorSystemParameters.h"
 
 #include <GoPxLSdk/GoJson.h>
 
@@ -74,7 +73,6 @@ private slots:
     void anomalyWarningsAllReported();
     void subscriptionRequiresConnection();
     void disconnectCallbackFenced();
-    void systemScopeNamesAndNotification();
     void parametersDataReportsClosedError();
 };
 
@@ -202,7 +200,9 @@ void GocatorPluginLogicTests::catalogDeduplicatesEndpoints()
         {"10.0.0.7", "4021", "333", false, 0},
     };
     const auto entries = gocator_catalog::catalog(devices);
-    QCOMPARE(entries.size(), std::size_t{3});
+    // 10.0.0.6 announces the default port beside 3602: one device on the
+    // non-default endpoint (the default-port endpoint serves no resource data).
+    QCOMPARE(entries.size(), std::size_t{2});
     QCOMPARE(entries[0].id, std::string("4021-111"));
     const auto addressOf = [](const playground::DeviceInfo& entry) {
         for (const auto& [key, value] : entry.details)
@@ -210,9 +210,26 @@ void GocatorPluginLogicTests::catalogDeduplicatesEndpoints()
         return std::string{};
     };
     QCOMPARE(addressOf(entries[0]), std::string("10.0.0.5"));
-    QCOMPARE(addressOf(entries[1]), std::string("10.0.0.6"));
-    QCOMPARE(addressOf(entries[2]), std::string("10.0.0.6:3602"));
-    QCOMPARE(entries[2].id, std::string("4021-222"));
+    QCOMPARE(addressOf(entries[1]), std::string("10.0.0.6:3602"));
+    QCOMPARE(entries[1].id, std::string("4021-222"));
+
+    // Emulator shape, both discovery orders: one device on the 4400 endpoint.
+    const std::vector<Gocator::DeviceInfo> emulatorPair{
+        {"192.168.0.139", "", "0", true, gocator::kDefaultControlPort},
+        {"192.168.0.139", "4021", "191720", false, 4400},
+    };
+    const auto paired = gocator_catalog::catalog(emulatorPair);
+    QCOMPARE(paired.size(), std::size_t{1});
+    QCOMPARE(paired.front().id, std::string("4021-191720"));
+    QCOMPARE(addressOf(paired.front()), std::string("192.168.0.139:4400"));
+    const std::vector<Gocator::DeviceInfo> emulatorPairReversed{
+        {"192.168.0.139", "4021", "191720", false, 4400},
+        {"192.168.0.139", "", "0", true, gocator::kDefaultControlPort},
+    };
+    const auto pairedReversed = gocator_catalog::catalog(emulatorPairReversed);
+    QCOMPARE(pairedReversed.size(), std::size_t{1});
+    QCOMPARE(pairedReversed.front().id, std::string("4021-191720"));
+    QCOMPARE(addressOf(pairedReversed.front()), std::string("192.168.0.139:4400"));
 
     bool addressInDetails = false;
     for (const auto& [key, value] : entries[0].details)
@@ -342,26 +359,6 @@ void GocatorPluginLogicTests::disconnectCallbackFenced()
     sensor.notifyDisconnectedForTest();
     sensor.notifyResourceChangedForTest(Gocator::ParameterTarget::Scanner);
     QCOMPARE(finished.load(), 1);
-}
-
-void GocatorPluginLogicTests::systemScopeNamesAndNotification()
-{
-    // The plugin declares the System parameters and announces them on a System
-    // resource change through the same names (GocatorSystemParameters.h), so a
-    // System change reaches every declared System parameter: runningState and
-    // quickEditEnabled. The core must also deliver a System notification to the
-    // installed callback, which is the path the plugin subscribes through.
-    QCOMPARE(std::string(gocator_system::kParameterNames.runningState), std::string("runningState"));
-    QCOMPARE(std::string(gocator_system::kParameterNames.quickEditEnabled), std::string("quickEditEnabled"));
-
-    Gocator sensor;
-    bool notified = false;
-    Gocator::ParameterTarget received = Gocator::ParameterTarget::Scanner;
-    sensor.installSubscriptionCallbacksForTest(
-        [&](Gocator::ParameterTarget target) { notified = true; received = target; }, {});
-    sensor.notifyResourceChangedForTest(Gocator::ParameterTarget::System);
-    QVERIFY(notified);
-    QVERIFY(received == Gocator::ParameterTarget::System);
 }
 
 void GocatorPluginLogicTests::parametersDataReportsClosedError()
