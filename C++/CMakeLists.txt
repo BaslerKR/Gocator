@@ -39,10 +39,8 @@ add_library(gocator_core
     GrabCallbackState.h
     Internal/GocatorConnection.cpp
     Internal/GocatorDiscovery.cpp
-    Internal/GocatorParameterSet.cpp
     Internal/GocatorResourceClient.cpp
     Internal/GocatorSdkRuntime.cpp
-    Internal/GocatorSettingsManager.cpp
 )
 
 target_include_directories(gocator_core
