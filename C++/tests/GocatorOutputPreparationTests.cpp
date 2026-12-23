@@ -10,6 +10,8 @@ private slots:
     void stageFailuresAndContinuation_data();
     void stageFailuresAndContinuation();
     void removeFailureIsTolerated();
+    void liveSourceUsesObservedMode();
+    void unavailableScanModeCannotReachOutputMutation();
 };
 
 void GocatorOutputPreparationTests::stageFailuresAndContinuation_data()
@@ -52,6 +54,32 @@ void GocatorOutputPreparationTests::removeFailureIsTolerated()
         [&] { registered = true; }, [&](auto) { ++observed; });
     QVERIFY(registered);
     QCOMPARE(observed, 0);
+}
+
+void GocatorOutputPreparationTests::liveSourceUsesObservedMode()
+{
+    QCOMPARE(gocator::readLiveOutputSource("engine", [] { return 2; }),
+        std::string("scan:engine:scanner-0:topUniformProfile"));
+    QCOMPARE(gocator::readLiveOutputSource("engine", [] { return 3; }),
+        std::string("scan:engine:scanner-0:topUniformSurface"));
+    QCOMPARE(gocator::readLiveOutputSource("LMIConfocalLineProfiler", [] { return 3; }),
+        std::string("scan:LMIConfocalLineProfiler:scanner-0:topUniformSurfaceLayer0"));
+}
+
+void GocatorOutputPreparationTests::unavailableScanModeCannotReachOutputMutation()
+{
+    int reads = 0;
+    bool mutated = false;
+    const auto prepare = [&] {
+        const auto source = gocator::readLiveOutputSource("engine", [&]() -> int {
+            ++reads;
+            throw std::runtime_error("scanMode unavailable");
+        });
+        mutated = !source.empty();
+    };
+    QVERIFY_EXCEPTION_THROWN(prepare(), std::runtime_error);
+    QCOMPARE(reads, 1);
+    QVERIFY(!mutated);
 }
 
 QTEST_APPLESS_MAIN(GocatorOutputPreparationTests)
