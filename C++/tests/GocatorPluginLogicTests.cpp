@@ -4,6 +4,7 @@
 #include "GocatorAnomalyWarnings.h"
 #include "GocatorCatalog.h"
 #include "GocatorParameterTree.h"
+#include "GocatorSystemParameters.h"
 
 #include <GoPxLSdk/GoJson.h>
 
@@ -73,6 +74,7 @@ private slots:
     void anomalyWarningsAllReported();
     void subscriptionRequiresConnection();
     void disconnectCallbackFenced();
+    void systemScopeNamesAndNotification();
     void parametersDataReportsClosedError();
 };
 
@@ -340,6 +342,26 @@ void GocatorPluginLogicTests::disconnectCallbackFenced()
     sensor.notifyDisconnectedForTest();
     sensor.notifyResourceChangedForTest(Gocator::ParameterTarget::Scanner);
     QCOMPARE(finished.load(), 1);
+}
+
+void GocatorPluginLogicTests::systemScopeNamesAndNotification()
+{
+    // The plugin declares the System parameters and announces them on a System
+    // resource change through the same names (GocatorSystemParameters.h), so a
+    // System change reaches every declared System parameter: runningState and
+    // quickEditEnabled. The core must also deliver a System notification to the
+    // installed callback, which is the path the plugin subscribes through.
+    QCOMPARE(std::string(gocator_system::kParameterNames.runningState), std::string("runningState"));
+    QCOMPARE(std::string(gocator_system::kParameterNames.quickEditEnabled), std::string("quickEditEnabled"));
+
+    Gocator sensor;
+    bool notified = false;
+    Gocator::ParameterTarget received = Gocator::ParameterTarget::Scanner;
+    sensor.installSubscriptionCallbacksForTest(
+        [&](Gocator::ParameterTarget target) { notified = true; received = target; }, {});
+    sensor.notifyResourceChangedForTest(Gocator::ParameterTarget::System);
+    QVERIFY(notified);
+    QVERIFY(received == Gocator::ParameterTarget::System);
 }
 
 void GocatorPluginLogicTests::parametersDataReportsClosedError()

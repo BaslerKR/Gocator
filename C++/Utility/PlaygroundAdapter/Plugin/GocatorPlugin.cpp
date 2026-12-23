@@ -5,6 +5,7 @@
 #include "GocatorCatalog.h"
 #include "GocatorDataSetGraphicsFrameAdapter.h"
 #include "GocatorParameterTree.h"
+#include "GocatorSystemParameters.h"
 
 #include <GoPxLSdk/GoDataSet.h>
 #include <GoPxLSdk/GoJson.h>
@@ -137,7 +138,7 @@ protected:
                               m_sensor->isOpened() ? DeviceErrorKind::Busy : DeviceErrorKind::Unavailable);
         }
         m_grabbing = true;
-        parameterChanged("runningState", "System");
+        parameterChanged(gocator_system::kParameterNames.runningState, "System");
         watchCapture(++m_capture, m_datasets.load(std::memory_order_acquire));
     }
 
@@ -155,7 +156,7 @@ protected:
         }
         m_grabbing = false;
         deregisterGrabCallback();
-        parameterChanged("runningState", "System");
+        parameterChanged(gocator_system::kParameterNames.runningState, "System");
         if (!error.empty()) throw DeviceError(error, DeviceErrorKind::Failed);
     }
 
@@ -175,7 +176,7 @@ private:
     void declareSystemParameters()
     {
         Parameter running;
-        running.name = "runningState";
+        running.name = gocator_system::kParameterNames.runningState;
         running.type = ParameterType::Choice;
         running.displayName = "Running state";
         running.group = {"System"};
@@ -196,7 +197,7 @@ private:
             });
 
         Parameter quick;
-        quick.name = "quickEditEnabled";
+        quick.name = gocator_system::kParameterNames.quickEditEnabled;
         quick.type = ParameterType::Boolean;
         quick.displayName = "Quick edit";
         quick.description = "Suppresses recalculation of existing scan data while editing configuration.";
@@ -390,8 +391,8 @@ private:
         // Vendor thread, under a vendor lock: only queue the refresh for the device thread.
         if (!m_accepting.load(std::memory_order_acquire)) return;
         if (target == Gocator::ParameterTarget::System) {
-            parameterChanged("runningState", "System");
-            parameterChanged("quickEditEnabled", "System");
+            parameterChanged(gocator_system::kParameterNames.runningState, "System");
+            parameterChanged(gocator_system::kParameterNames.quickEditEnabled, "System");
             return;
         }
         const std::uint32_t bit = target == Gocator::ParameterTarget::Scanner ? 1U : 2U;
