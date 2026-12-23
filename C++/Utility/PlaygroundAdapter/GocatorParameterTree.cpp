@@ -1,9 +1,13 @@
 #include "GocatorParameterTree.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <utility>
 
 namespace gocator
@@ -42,11 +46,13 @@ using GoPxLSdk::GoJson;
     }
 }
 
+/** JSON text of a number. The locale of the process must not turn its point into a comma. */
 [[nodiscard]] std::string formatNumber(const double number)
 {
-    char buffer[64]{};
-    std::snprintf(buffer, sizeof(buffer), "%.17g", number);
-    return buffer;
+    std::array<char, 64> buffer{};
+    const auto written = std::to_chars(buffer.data(), buffer.data() + buffer.size(), number,
+                                       std::chars_format::general, 17);
+    return written.ec == std::errc{} ? std::string(buffer.data(), written.ptr) : std::string();
 }
 
 [[nodiscard]] std::optional<std::int64_t> integerNumber(const GoJson& value)
@@ -111,10 +117,11 @@ using GoPxLSdk::GoJson;
     }
     if (!value.IsString()) return std::nullopt;
     try {
-        const std::string text = value.Get<std::string>();
-        std::size_t consumed = 0;
-        const double number = std::stod(text, &consumed);
-        if (consumed != text.size() || !std::isfinite(number)) return std::nullopt;
+        std::istringstream text(value.Get<std::string>());
+        text.imbue(std::locale::classic());
+        double number = 0.0;
+        if (!(text >> number) || text.peek() != std::istringstream::traits_type::eof() || !std::isfinite(number))
+            return std::nullopt;
         return number;
     } catch (...) {
         return std::nullopt;

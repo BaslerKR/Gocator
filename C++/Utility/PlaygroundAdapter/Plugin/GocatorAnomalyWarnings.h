@@ -27,7 +27,7 @@ inline std::string rangeReasonText(const GocatorRangeRejection::Reason reason)
     case GocatorRangeRejection::Reason::TruncatedData: return "range data is truncated";
     case GocatorRangeRejection::Reason::InvalidLayout: return "range layout differs from the declared grid";
     case GocatorRangeRejection::Reason::SizeLimitExceeded: return "range exceeds the frame size limit";
-    case GocatorRangeRejection::Reason::StorageRefused: return "frame storage was refused";
+    case GocatorRangeRejection::Reason::StorageRefused: return {}; // deliver() reports refused memory.
     case GocatorRangeRejection::Reason::None: return {};
     }
     return {};
@@ -47,7 +47,7 @@ inline std::string imageReasonText(const GraphicsImageFailure reason)
     case GraphicsImageFailure::OddWidth: return "image width is odd for its format";
     case GraphicsImageFailure::UnsupportedConversion: return "image conversion is unsupported";
     case GraphicsImageFailure::ExcessBytes: return "image stride is invalid";
-    case GraphicsImageFailure::StorageRefused: return "frame storage was refused";
+    case GraphicsImageFailure::StorageRefused: return {}; // deliver() reports refused memory.
     }
     return {};
 }

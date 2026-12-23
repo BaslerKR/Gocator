@@ -8,6 +8,7 @@
 #include <GoPxLSdk/GoJson.h>
 
 #include <chrono>
+#include <clocale>
 #include <condition_variable>
 #include <limits>
 #include <mutex>
@@ -131,6 +132,11 @@ void GocatorPluginLogicTests::resourceWriteEncoding()
     QCOMPARE(gocator::encodeLeafWrite(*scanMode, std::string("Bolt")), std::string{});
     QCOMPARE(gocator::encodeLeafWrite(*scanMode, std::int64_t{3}), std::string{});
     QCOMPARE(gocator::encodeLeafWrite(*scanLength, 25.5), std::string("25.5"));
+    // JSON has a point in every locale.
+    const std::string locale = std::setlocale(LC_NUMERIC, nullptr);
+    if (std::setlocale(LC_NUMERIC, "de_DE.UTF-8") || std::setlocale(LC_NUMERIC, "German"))
+        QCOMPARE(gocator::encodeLeafWrite(*scanLength, 25.5), std::string("25.5"));
+    std::setlocale(LC_NUMERIC, locale.c_str());
     QCOMPARE(gocator::encodeLeafWrite(*intensity, true), std::string("true"));
     QCOMPARE(gocator::encodeLeafWrite(*intensity, std::string("yes")), std::string{});
 
