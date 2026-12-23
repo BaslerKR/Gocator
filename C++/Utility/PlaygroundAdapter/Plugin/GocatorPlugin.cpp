@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -137,7 +138,7 @@ protected:
         }
         m_grabbing = true;
         parameterChanged("runningState", "System");
-        scheduleGrabCheck();
+        watchCapture(++m_capture, m_datasets.load(std::memory_order_acquire));
     }
 
     void stop() override
@@ -390,7 +391,7 @@ private:
         if (!m_accepting.load(std::memory_order_acquire)) return;
         if (target == Gocator::ParameterTarget::System) {
             parameterChanged("runningState", "System");
-            runLater([this] { checkGrabStopped(); });
+            parameterChanged("quickEditEnabled", "System");
             return;
         }
         const std::uint32_t bit = target == Gocator::ParameterTarget::Scanner ? 1U : 2U;
@@ -407,34 +408,31 @@ private:
         deviceLost("The Gocator connection was lost.");
     }
 
-    // A sensor that stops itself (for example at the end of an emulator replay, or
-    // stopped by another client) sends no more datasets but also no disconnect.
-    // Poll the running state while grabbing so Live ends with captureFailed instead
-    // of staying silent; the System subscription above only makes this sooner.
-    void scheduleGrabCheck()
+    /**
+     * Ends the capture when the sensor stopped by itself: a replay that ended, or a stop by another
+     * client. The sensor then sends neither frames nor a disconnect. A frame that arrived since the
+     * last look, @p datasets, may be the last of several, so only a quiet sensor counts as stopped.
+     */
+    void watchCapture(const std::uint64_t capture, const std::uint64_t datasets)
     {
-        runLater([this] {
-            if (checkGrabStopped()) return;
-            scheduleGrabCheck();
-        }, std::chrono::seconds(2));
+        runLater([this, capture, datasets] {
+            if (!m_grabbing || capture != m_capture) return;
+            const std::uint64_t arrived = m_datasets.load(std::memory_order_acquire);
+            if (arrived == datasets && sensorStopped()) {
+                captureFailed("The Gocator stopped capturing.");
+                return;
+            }
+            watchCapture(capture, arrived);
+        }, std::chrono::seconds(1));
     }
 
-    /** @return true when grabbing ended here (the watchdog must not reschedule). */
-    bool checkGrabStopped()
+    [[nodiscard]] bool sensorStopped() const
     {
-        if (!m_accepting.load(std::memory_order_acquire) || !m_grabbing || !m_sensor) return true;
         try {
-            if (m_sensor->systemState().running != Gocator::SystemState::Running::Running)
-            {
-                // Leave m_grabbing set: the stop() that follows captureFailed must still
-                // run the sensor stop so the core clears its grabbing state.
-                captureFailed("The Gocator stopped capturing.");
-                return true;
-            }
+            return m_sensor->systemState().running != Gocator::SystemState::Running::Running;
         } catch (...) {
-            // A lost connection is reported through onDisconnected instead.
+            return false; // onDisconnected() reports a lost connection.
         }
-        return false;
     }
 
     // Frames ----------------------------------------------------------------------------------
@@ -451,6 +449,7 @@ private:
     void onDataSet(const GoPxLSdk::GoDataSet& dataSet)
     {
         if (!m_accepting.load(std::memory_order_acquire)) return;
+        m_datasets.fetch_add(1, std::memory_order_acq_rel);
         try {
             auto builder = frameBuilder();
             GocatorFrameAnomalies anomalies;
@@ -474,6 +473,8 @@ private:
     GocatorDataSetGraphicsFrameAdapter m_adapter;
     std::atomic<bool> m_accepting{false};
     std::atomic<std::uint32_t> m_refreshPending{0};
+    std::atomic<std::uint64_t> m_datasets{0};
+    std::uint64_t m_capture = 0;
     bool m_grabbing = false;
     Gocator::CallbackId m_grabCallbackId = 0;
     std::map<Gocator::ParameterTarget, GoPxLSdk::GoJson> m_dataCache;
