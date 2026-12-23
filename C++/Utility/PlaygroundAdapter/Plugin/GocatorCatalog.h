@@ -6,8 +6,11 @@
  *
  * Deduplication and identity follow the former controller: one entry per target endpoint,
  * duplicate endpoints merged, and a stable id from model and serial number (an address only
- * for virtual or serial-less sensors, which have no stable serial).
+ * for virtual or serial-less sensors, which have no stable serial). The connect target
+ * ("address" or "address:port") travels in the details under "Address".
  */
+
+#include <Playground/DevicePlugin.h>
 
 #include "Gocator.h"
 #include "Internal/GocatorSelection.h"
@@ -15,19 +18,10 @@
 #include <cctype>
 #include <map>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace gocator_catalog
 {
-
-struct CatalogEntry {
-    std::string id;
-    std::string name;
-    std::vector<std::pair<std::string, std::string>> details;
-    /** "address" or "address:port" used to connect; also shown in the details. */
-    std::string targetId;
-};
 
 /** One device per target endpoint; later duplicates only fill in missing model/serial/virtual. */
 inline std::vector<Gocator::DeviceInfo> normalizedDevices(const std::vector<Gocator::DeviceInfo>& devices)
@@ -65,25 +59,25 @@ inline std::string stableDeviceId(const Gocator::DeviceInfo& device)
     return gocator::targetIdForDevice(device);
 }
 
-inline CatalogEntry catalogEntry(const Gocator::DeviceInfo& device)
+inline playground::DeviceInfo catalogEntry(const Gocator::DeviceInfo& device)
 {
-    CatalogEntry entry;
-    entry.targetId = gocator::targetIdForDevice(device);
-    entry.id = stableDeviceId(device);
-    entry.name = Gocator::formatDeviceName(device.model, device.serial, entry.targetId, device.isVirtual);
-    entry.details.emplace_back("Model", device.model.empty() ? "Unknown" : device.model);
-    entry.details.emplace_back("Serial number", device.serial.empty() ? "0" : device.serial);
-    entry.details.emplace_back("Address", entry.targetId);
+    playground::DeviceInfo info;
+    const std::string targetId = gocator::targetIdForDevice(device);
+    info.id = stableDeviceId(device);
+    info.name = Gocator::formatDeviceName(device.model, device.serial, targetId, device.isVirtual);
+    info.details.emplace_back("Model", device.model.empty() ? "Unknown" : device.model);
+    info.details.emplace_back("Serial number", device.serial.empty() ? "0" : device.serial);
+    info.details.emplace_back("Address", targetId);
     if (device.controlPort != gocator::kDefaultControlPort)
-        entry.details.emplace_back("Control port", std::to_string(device.controlPort));
+        info.details.emplace_back("Control port", std::to_string(device.controlPort));
     if (device.isVirtual)
-        entry.details.emplace_back("Type", "Virtual sensor");
-    return entry;
+        info.details.emplace_back("Type", "Virtual sensor");
+    return info;
 }
 
-inline std::vector<CatalogEntry> catalog(const std::vector<Gocator::DeviceInfo>& devices)
+inline std::vector<playground::DeviceInfo> catalog(const std::vector<Gocator::DeviceInfo>& devices)
 {
-    std::vector<CatalogEntry> result;
+    std::vector<playground::DeviceInfo> result;
     for (const auto& device : normalizedDevices(devices))
         result.push_back(catalogEntry(device));
     return result;

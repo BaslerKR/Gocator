@@ -186,9 +186,24 @@ struct Gocator::Impl
     }
 
     mutable std::mutex subscriptionMutex;
+    std::condition_variable subscriptionDrained;
+    int subscriptionInFlight = 0;
     std::function<void(ParameterTarget)> resourceChangeCallback;
     std::function<void()> disconnectCallback;
     std::atomic<bool> acceptingNotifications{false};
+
+    /** Counts one running vendor notification callback so unsubscribe can fence it. */
+    struct SubscriptionInFlight {
+        explicit SubscriptionInFlight(Impl* owner) : owner(owner) {}
+        ~SubscriptionInFlight()
+        {
+            std::lock_guard<std::mutex> lock(owner->subscriptionMutex);
+            if (--owner->subscriptionInFlight == 0) owner->subscriptionDrained.notify_all();
+        }
+        SubscriptionInFlight(const SubscriptionInFlight&) = delete;
+        SubscriptionInFlight& operator=(const SubscriptionInFlight&) = delete;
+        Impl* owner;
+    };
     std::shared_ptr<GoPxLSdk::GoResource> subscribedScanner;
     std::shared_ptr<GoPxLSdk::GoResource> subscribedSensor;
     std::shared_ptr<GoPxLSdk::GoResource> subscribedSystem;
@@ -203,8 +218,11 @@ struct Gocator::Impl
             std::lock_guard<std::mutex> lock(subscriptionMutex);
             if (!acceptingNotifications.load(std::memory_order_acquire)) return;
             callback = resourceChangeCallback;
+            if (!callback) return;
+            ++subscriptionInFlight;
         }
-        if (callback) callback(target);
+        const SubscriptionInFlight inFlight(this);
+        callback(target);
     }
 
     void notifyDisconnected()
@@ -214,8 +232,20 @@ struct Gocator::Impl
             std::lock_guard<std::mutex> lock(subscriptionMutex);
             if (!acceptingNotifications.load(std::memory_order_acquire)) return;
             callback = disconnectCallback;
+            if (!callback) return;
+            ++subscriptionInFlight;
         }
-        if (callback) callback();
+        const SubscriptionInFlight inFlight(this);
+        callback();
+    }
+
+    void installSubscriptionCallbacksForTest(std::function<void(ParameterTarget)> onChange,
+                                             std::function<void()> onDisconnect)
+    {
+        std::lock_guard<std::mutex> lock(subscriptionMutex);
+        resourceChangeCallback = std::move(onChange);
+        disconnectCallback = std::move(onDisconnect);
+        acceptingNotifications.store(true, std::memory_order_release);
     }
 
     bool subscribeToParameterChanges(std::function<void(ParameterTarget)> onChange,
@@ -287,6 +317,16 @@ struct Gocator::Impl
             acceptingNotifications.store(false, std::memory_order_release);
             resourceChangeCallback = {};
             disconnectCallback = {};
+        }
+        // Fence running notification and disconnect callbacks. The vendor header does not
+        // promise that clearing the disconnect handler waits for a running handler (unlike
+        // RemoveNotificationListener), so nobody may use the callbacks after we return.
+        // This cannot deadlock with controlMutex held: a running callback only holds the
+        // subscription copy and posts to its owner, it never takes controlMutex, and the
+        // wait releases subscriptionMutex while blocked.
+        {
+            std::unique_lock<std::mutex> subLock(subscriptionMutex);
+            subscriptionDrained.wait(subLock, [this] { return subscriptionInFlight == 0; });
         }
         if (!connection) {
             scannerListenerId = 0;
@@ -1232,8 +1272,9 @@ std::string Gocator::getParametersSchema(ParameterTarget target) const
     return "{}";
 }
 
-std::string Gocator::getParametersData(ParameterTarget target) const
+std::string Gocator::getParametersData(ParameterTarget target, std::string* error) const
 {
+    if (error) error->clear();
     if (target == ParameterTarget::System) {
         const auto state = systemState();
         const char* running = state.running == SystemState::Running::Ready ? "ready"
@@ -1242,7 +1283,10 @@ std::string Gocator::getParametersData(ParameterTarget target) const
             + "\",\"quickEditEnabled\":" + (state.quickEditEnabled ? "true" : "false") + "}}";
     }
     std::lock_guard<std::recursive_mutex> lock(_impl->controlMutex);
-    if (!_impl->isOpened.load()) return "{}";
+    if (!_impl->isOpened.load()) {
+        if (error) *error = "Gocator is disconnected.";
+        return "{}";
+    }
     try
     {
         const std::string path = _impl->getParameterTargetPath(target);
@@ -1250,7 +1294,13 @@ std::string Gocator::getParametersData(ParameterTarget target) const
     }
     catch (const std::exception& e)
     {
+        if (error) *error = e.what();
         syslog("getParametersData failed: " + std::string(e.what()), true);
+    }
+    catch (...)
+    {
+        if (error) *error = "Gocator parameter read failed with an unknown error.";
+        syslog("getParametersData failed with an unknown error", true);
     }
     return "{}";
 }
@@ -1299,6 +1349,21 @@ bool Gocator::subscribeToParameterChanges(ResourceChangeCallback onChange, Disco
 void Gocator::unsubscribeFromParameterChanges()
 {
     _impl->unsubscribeFromParameterChanges();
+}
+
+void Gocator::installSubscriptionCallbacksForTest(ResourceChangeCallback onChange, DisconnectCallback onDisconnect)
+{
+    _impl->installSubscriptionCallbacksForTest(std::move(onChange), std::move(onDisconnect));
+}
+
+void Gocator::notifyResourceChangedForTest(ParameterTarget target)
+{
+    _impl->notifyResourceChanged(target);
+}
+
+void Gocator::notifyDisconnectedForTest()
+{
+    _impl->notifyDisconnected();
 }
 
 void Gocator::invalidateParameterCache(ParameterTarget target)

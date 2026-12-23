@@ -180,9 +180,11 @@ public:
      * Reads current values exposed by a scanner or sensor resource.
      *
      * @param target Resource family to inspect.
+     * @param error When given, receives the failure reason (for example "Gocator is
+     *              disconnected.") instead of the caller only seeing an empty object.
      * @return Resource data as JSON, or an empty object when unavailable.
      */
-    std::string getParametersData(ParameterTarget target) const;
+    std::string getParametersData(ParameterTarget target, std::string* error = nullptr) const;
 
     /**
      * Applies one JSON value to a scanner or sensor resource path.
@@ -219,7 +221,11 @@ public:
      */
     bool subscribeToParameterChanges(ResourceChangeCallback onChange, DisconnectCallback onDisconnect = {},
         std::string* error = nullptr);
-    /** @brief Removes the subscriptions and callbacks. Safe to call repeatedly and while closed. */
+    /**
+     * @brief Removes the subscriptions and callbacks and returns only after the last running
+     *        notification or disconnect callback ended, so no callback can reach the caller
+     *        afterwards. Safe to call repeatedly and while closed.
+     */
     void unsubscribeFromParameterChanges();
     /** @brief Drops the cached schema and data of one resource so the next read re-fetches it. */
     void invalidateParameterCache(ParameterTarget target);
@@ -240,6 +246,13 @@ public:
 private:
     friend class GocatorConnectionControlTests;
     friend class GocatorConnectionStateTests;
+    friend class GocatorPluginLogicTests;
+    /** @brief Test seam: installs subscription callbacks without a connection. */
+    void installSubscriptionCallbacksForTest(ResourceChangeCallback onChange, DisconnectCallback onDisconnect);
+    /** @brief Test seam: delivers one resource-change notification through the production gate. */
+    void notifyResourceChangedForTest(ParameterTarget target);
+    /** @brief Test seam: delivers one disconnect notification through the production gate. */
+    void notifyDisconnectedForTest();
     /** @brief Test seam: holds the connection control lock while the callbacks run. */
     void holdControlForTest(const std::function<void()>& entered, const std::function<void()>& release);
     /** @brief Test seam: delivers a synthetic dataset through the production receiver. */

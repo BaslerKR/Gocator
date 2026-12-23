@@ -135,16 +135,16 @@ using GoPxLSdk::GoJson;
     return key;
 }
 
-[[nodiscard]] ParameterLeafLevel levelOf(const GoJson& schema)
+[[nodiscard]] playground::ParameterLevel levelOf(const GoJson& schema)
 {
     std::string value = stringMember(schema, "visibility");
     if (value.empty()) value = stringMember(schema, "level");
     std::transform(value.begin(), value.end(), value.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (value == "advanced") return ParameterLeafLevel::Advanced;
-    if (value == "expert") return ParameterLeafLevel::Expert;
-    if (value == "hidden") return ParameterLeafLevel::Hidden;
-    return ParameterLeafLevel::Basic;
+    if (value == "advanced") return playground::ParameterLevel::Advanced;
+    if (value == "expert") return playground::ParameterLevel::Expert;
+    if (value == "hidden") return playground::ParameterLevel::Hidden;
+    return playground::ParameterLevel::Basic;
 }
 
 [[nodiscard]] std::string unitOf(const GoJson& schema)
@@ -174,25 +174,25 @@ void appendCategory(std::vector<std::string>* path, const std::string& label)
     return escaped;
 }
 
-std::optional<ParameterLeafValue> decodeValue(const ParameterLeafType type, const GoJson& raw,
+std::optional<playground::ParameterValue> decodeValue(const playground::ParameterType type, const GoJson& raw,
                                               const ParameterLeaf* leafForChoice)
 {
     switch (type) {
-    case ParameterLeafType::Choice: {
+    case playground::ParameterType::Choice: {
         if (leafForChoice == nullptr || raw.IsNull()) return std::nullopt;
         const std::string encoded = encodedValue(raw);
         for (std::size_t index = 0; index < leafForChoice->choiceValues.size(); ++index)
             if (leafForChoice->choiceValues[index] == encoded) return leafForChoice->choices[index];
         return std::nullopt;
     }
-    case ParameterLeafType::Boolean:
+    case playground::ParameterType::Boolean:
         if (raw.IsBoolean()) return raw.Get<bool>();
         return std::nullopt;
-    case ParameterLeafType::Integer:
+    case playground::ParameterType::Integer:
         return integerValue(raw);
-    case ParameterLeafType::Real:
+    case playground::ParameterType::Real:
         return floatValue(raw);
-    case ParameterLeafType::Text:
+    case playground::ParameterType::Text:
         if (raw.IsString()) return raw.Get<std::string>();
         if (raw.IsNumber()) return encodedValue(raw);
         return std::nullopt;
@@ -220,7 +220,7 @@ void addLeaf(std::vector<ParameterLeaf>* leaves, const std::string& path, const 
     const GoJson enumTexts = member(schema, "enumText");
 
     if (enumValues.IsArray() && enumValues.Size() != 0U) {
-        leaf.type = ParameterLeafType::Choice;
+        leaf.type = playground::ParameterType::Choice;
         for (std::size_t index = 0; index < enumValues.Size(); ++index) {
             const GoJson raw = enumValues.At(static_cast<int>(index));
             if (!raw.IsString() && !raw.IsNumber() && !raw.IsBoolean()) continue;
@@ -246,19 +246,19 @@ void addLeaf(std::vector<ParameterLeaf>* leaves, const std::string& path, const 
         // An enum whose entries were all unusable becomes a plain text leaf can't be written
         // meaningfully; keep it a Choice with no entries, matching the old projection.
     } else if (type == "boolean") {
-        leaf.type = ParameterLeafType::Boolean;
+        leaf.type = playground::ParameterType::Boolean;
     } else if (type == "integer") {
-        leaf.type = ParameterLeafType::Integer;
+        leaf.type = playground::ParameterType::Integer;
         if (const auto minimum = integerBound(schema, "minimum", leaf.observationError)) leaf.minimum = *minimum;
         if (const auto maximum = integerBound(schema, "maximum", leaf.observationError)) leaf.maximum = *maximum;
         if (const auto step = integerBound(schema, "multipleOf", leaf.observationError)) leaf.step = *step;
     } else if (type == "number" || type == "float") {
-        leaf.type = ParameterLeafType::Real;
+        leaf.type = playground::ParameterType::Real;
         if (const auto minimum = numberBound(schema, "minimum")) leaf.minimum = *minimum;
         if (const auto maximum = numberBound(schema, "maximum")) leaf.maximum = *maximum;
         if (const auto step = numberBound(schema, "multipleOf")) leaf.step = *step;
     } else {
-        leaf.type = ParameterLeafType::Text;
+        leaf.type = playground::ParameterType::Text;
     }
     (void)rawValue;
     leaves->push_back(std::move(leaf));
@@ -346,7 +346,7 @@ std::vector<ParameterLeaf> flattenResource(const GoJson& schema, const GoJson& d
     return leaves;
 }
 
-std::optional<ParameterLeafValue> leafValue(const ParameterLeaf& leaf, const GoJson& data)
+std::optional<playground::ParameterValue> leafValue(const ParameterLeaf& leaf, const GoJson& data)
 {
     GoJson raw;
     try {
@@ -357,10 +357,10 @@ std::optional<ParameterLeafValue> leafValue(const ParameterLeaf& leaf, const GoJ
     return decodeValue(leaf.type, raw, &leaf);
 }
 
-std::string encodeLeafWrite(const ParameterLeaf& leaf, const ParameterLeafValue& value)
+std::string encodeLeafWrite(const ParameterLeaf& leaf, const playground::ParameterValue& value)
 {
     switch (leaf.type) {
-    case ParameterLeafType::Choice: {
+    case playground::ParameterType::Choice: {
         const auto* entry = std::get_if<std::string>(&value);
         if (!entry) return {};
         for (std::size_t index = 0; index < leaf.choices.size(); ++index) {
@@ -370,20 +370,20 @@ std::string encodeLeafWrite(const ParameterLeaf& leaf, const ParameterLeafValue&
         }
         return {};
     }
-    case ParameterLeafType::Integer: {
+    case playground::ParameterType::Integer: {
         const auto* number = std::get_if<std::int64_t>(&value);
         return number ? std::to_string(*number) : std::string{};
     }
-    case ParameterLeafType::Real: {
+    case playground::ParameterType::Real: {
         const auto* number = std::get_if<double>(&value);
         if (!number || !std::isfinite(*number)) return {};
         return formatNumber(*number);
     }
-    case ParameterLeafType::Boolean: {
+    case playground::ParameterType::Boolean: {
         const auto* flag = std::get_if<bool>(&value);
         return flag ? (*flag ? "true" : "false") : std::string{};
     }
-    case ParameterLeafType::Text: {
+    case playground::ParameterType::Text: {
         const auto* text = std::get_if<std::string>(&value);
         return text ? jsonEscape(*text) : std::string{};
     }

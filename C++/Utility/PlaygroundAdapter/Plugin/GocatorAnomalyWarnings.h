@@ -2,17 +2,14 @@
 
 /**
  * @file GocatorAnomalyWarnings.h
- * @brief Turns per-dataset conversion anomalies into rate-limited warning texts.
+ * @brief Warning texts for the conversion anomalies of one dataset.
  *
- * The former controller reported every anomaly in Single and the first plus every
- * hundredth occurrence per reason in Live; the same admission lives here so a dataset
- * with a bad part still publishes and explains itself in the log.
+ * Every anomaly is composed here and logged by the device; `Device::log()` already combines
+ * repeated messages, so there is no counting or Live/Single distinction in the plugin.
  */
 
 #include "GocatorDataSetGraphicsFrameAdapter.h"
 
-#include <array>
-#include <cstdint>
 #include <limits>
 #include <string>
 #include <vector>
@@ -55,66 +52,57 @@ inline std::string imageReasonText(const GraphicsImageFailure reason)
     return {};
 }
 
-class AnomalyWarnings final
+/** One warning text per anomaly of @p anomalies, including the overflow occurrences. */
+inline std::vector<std::string> anomalyWarnings(const GocatorFrameAnomalies& anomalies)
 {
-public:
-    /** Warning texts admitted for this dataset: all of them in Single, first and every
-     *  hundredth per reason in Live. */
-    std::vector<std::string> report(const GocatorFrameAnomalies& anomalies, const bool single)
-    {
-        std::vector<std::string> texts;
-        const auto handleRange = [&](const GocatorRangeRejection& evidence) {
-            const std::string reason = rangeReasonText(evidence.reason);
-            if (reason.empty() || !admit(m_rangeCounts[static_cast<std::size_t>(evidence.reason)], single))
-                return;
-            std::string text = "Gocator range:";
-            if (evidence.part != (std::numeric_limits<std::uint32_t>::max)())
-                text += " part " + std::to_string(evidence.part) + ",";
-            text += " " + reason;
-            if (evidence.width != 0U || evidence.height != 0U)
-                text += " (" + std::to_string(evidence.width) + "x" + std::to_string(evidence.height) + ")";
-            text += evidence.frameRetained ? "; fitted and published." : "; not published.";
+    std::vector<std::string> texts;
+    const auto rangeText = [](const GocatorRangeRejection& evidence) {
+        const std::string reason = rangeReasonText(evidence.reason);
+        if (reason.empty()) return std::string{};
+        std::string text = "Gocator range:";
+        if (evidence.part != (std::numeric_limits<std::uint32_t>::max)())
+            text += " part " + std::to_string(evidence.part) + ",";
+        text += " " + reason;
+        if (evidence.width != 0U || evidence.height != 0U)
+            text += " (" + std::to_string(evidence.width) + "x" + std::to_string(evidence.height) + ")";
+        text += evidence.frameRetained ? "; fitted and published." : "; not published.";
+        return text;
+    };
+    const auto imageText = [](const GocatorImageRejection& evidence) {
+        const std::string reason = imageReasonText(evidence.reason);
+        if (reason.empty()) return std::string{};
+        std::string text = "Gocator image: " + reason;
+        if (evidence.width != 0U || evidence.height != 0U)
+            text += " (" + std::to_string(evidence.width) + "x" + std::to_string(evidence.height) + ")";
+        text += evidence.imageRetained ? "; fitted and published." : "; not published.";
+        return text;
+    };
+
+    for (std::size_t index = 0; index < anomalies.rangeCount; ++index) {
+        if (std::string text = rangeText(anomalies.ranges[index]); !text.empty())
             texts.push_back(std::move(text));
-        };
-        const auto handleImage = [&](const GocatorImageRejection& evidence) {
-            const std::string reason = imageReasonText(evidence.reason);
-            if (reason.empty() || !admit(m_imageCounts[static_cast<std::size_t>(evidence.reason)], single))
-                return;
-            std::string text = "Gocator image: " + reason;
-            if (evidence.width != 0U || evidence.height != 0U)
-                text += " (" + std::to_string(evidence.width) + "x" + std::to_string(evidence.height) + ")";
-            text += evidence.imageRetained ? "; fitted and published." : "; not published.";
+    }
+    for (std::size_t reason = 0; reason < anomalies.rangeOverflowByReason.size(); ++reason) {
+        for (std::size_t seen = 0; seen < anomalies.rangeOverflowByReason[reason]; ++seen) {
+            GocatorRangeRejection overflow;
+            overflow.reason = static_cast<GocatorRangeRejection::Reason>(reason);
+            if (std::string text = rangeText(overflow); !text.empty())
+                texts.push_back(std::move(text));
+        }
+    }
+    for (std::size_t index = 0; index < anomalies.imageCount; ++index) {
+        if (std::string text = imageText(anomalies.images[index]); !text.empty())
             texts.push_back(std::move(text));
-        };
-
-        for (std::size_t index = 0; index < anomalies.rangeCount; ++index)
-            handleRange(anomalies.ranges[index]);
-        for (std::size_t reason = 0; reason < anomalies.rangeOverflowByReason.size(); ++reason)
-            for (std::size_t seen = 0; seen < anomalies.rangeOverflowByReason[reason]; ++seen) {
-                GocatorRangeRejection overflow;
-                overflow.reason = static_cast<GocatorRangeRejection::Reason>(reason);
-                handleRange(overflow);
-            }
-        for (std::size_t index = 0; index < anomalies.imageCount; ++index)
-            handleImage(anomalies.images[index]);
-        for (std::size_t reason = 0; reason < anomalies.imageOverflowByReason.size(); ++reason)
-            for (std::size_t seen = 0; seen < anomalies.imageOverflowByReason[reason]; ++seen) {
-                GocatorImageRejection overflow;
-                overflow.reason = static_cast<GraphicsImageFailure>(reason);
-                handleImage(overflow);
-            }
-        return texts;
     }
-
-private:
-    static bool admit(std::uint64_t& counter, const bool single)
-    {
-        const std::uint64_t count = ++counter;
-        return single || count == 1U || count % 100U == 0U;
+    for (std::size_t reason = 0; reason < anomalies.imageOverflowByReason.size(); ++reason) {
+        for (std::size_t seen = 0; seen < anomalies.imageOverflowByReason[reason]; ++seen) {
+            GocatorImageRejection overflow;
+            overflow.reason = static_cast<GraphicsImageFailure>(reason);
+            if (std::string text = imageText(overflow); !text.empty())
+                texts.push_back(std::move(text));
+        }
     }
-
-    std::array<std::uint64_t, GocatorFrameAnomalies::rangeReasonCount> m_rangeCounts{};
-    std::array<std::uint64_t, GocatorFrameAnomalies::imageReasonCount> m_imageCounts{};
-};
+    return texts;
+}
 
 } // namespace gocator_warnings

@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <tuple>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,7 +27,6 @@ using playground::DeviceError;
 using playground::DeviceErrorKind;
 using playground::LogLevel;
 using playground::Parameter;
-using playground::ParameterLevel;
 using playground::ParameterState;
 using playground::ParameterType;
 using playground::ParameterValue;
@@ -41,34 +41,6 @@ using playground::ParameterValue;
     return {};
 }
 
-[[nodiscard]] ParameterType parameterType(const gocator::ParameterLeafType type)
-{
-    switch (type) {
-    case gocator::ParameterLeafType::Integer: return ParameterType::Integer;
-    case gocator::ParameterLeafType::Real: return ParameterType::Real;
-    case gocator::ParameterLeafType::Boolean: return ParameterType::Boolean;
-    case gocator::ParameterLeafType::Choice: return ParameterType::Choice;
-    case gocator::ParameterLeafType::Text: return ParameterType::Text;
-    }
-    return ParameterType::Text;
-}
-
-[[nodiscard]] ParameterLevel parameterLevel(const gocator::ParameterLeafLevel level)
-{
-    switch (level) {
-    case gocator::ParameterLeafLevel::Advanced: return ParameterLevel::Advanced;
-    case gocator::ParameterLeafLevel::Expert: return ParameterLevel::Expert;
-    case gocator::ParameterLeafLevel::Hidden: return ParameterLevel::Hidden;
-    case gocator::ParameterLeafLevel::Basic: return ParameterLevel::Basic;
-    }
-    return ParameterLevel::Basic;
-}
-
-[[nodiscard]] ParameterValue toParameterValue(const gocator::ParameterLeafValue& value)
-{
-    return std::visit([](const auto& typed) { return ParameterValue(typed); }, value);
-}
-
 /** Maps a refused core write to the failure the SDK reports; an uncertain dispatch stays Failed. */
 [[nodiscard]] DeviceError writeFailure(const Gocator::ParameterWriteResult& result)
 {
@@ -79,7 +51,7 @@ using playground::ParameterValue;
 class GocatorDevice final : public playground::Device
 {
 public:
-    GocatorDevice(playground::DeviceInfo info, std::string targetId)
+    explicit GocatorDevice(std::string targetId)
         : m_targetId(std::move(targetId))
     {
         m_sensor = std::make_unique<Gocator>([this](const gocator::OutputPreparationFailure stage) {
@@ -91,7 +63,6 @@ public:
                 std::string("Gocator acquisition output ") + step
                     + " failed; continuing with the existing outputs.");
         });
-        (void)info;
     }
 
 protected:
@@ -115,8 +86,8 @@ protected:
                 "Gocator parameter change notifications are unavailable: " + subscribeError);
         }
 
-        declareScope(Gocator::ParameterTarget::Scanner);
-        declareScope(Gocator::ParameterTarget::Sensor);
+        refreshScope(Gocator::ParameterTarget::Scanner);
+        refreshScope(Gocator::ParameterTarget::Sensor);
     }
 
     void close() override
@@ -143,10 +114,9 @@ protected:
         m_dataCache.clear();
     }
 
-    void start(const CaptureMode mode) override
+    void start(CaptureMode) override
     {
         if (!m_sensor) throw DeviceError("The Gocator is not open.", DeviceErrorKind::Unavailable);
-        m_single.store(mode == CaptureMode::Single, std::memory_order_release);
         m_sequence.store(0, std::memory_order_release);
         m_grabCallbackId = m_sensor->registerGrabCallback(
             [this](const GoPxLSdk::GoDataSet& dataSet, std::size_t) { onDataSet(dataSet); });
@@ -258,101 +228,160 @@ private:
 
     [[nodiscard]] const GoPxLSdk::GoJson& cachedData(const Gocator::ParameterTarget target)
     {
-        auto [entry, inserted] = m_dataCache.try_emplace(target);
-        if (inserted) {
-            try {
-                entry->second = GoPxLSdk::GoJson(m_sensor->getParametersData(target));
-            } catch (...) {
-                entry->second = GoPxLSdk::GoJson();
-            }
+        const auto found = m_dataCache.find(target);
+        if (found != m_dataCache.end()) return found->second;
+        std::string error;
+        const std::string text = m_sensor->getParametersData(target, &error);
+        if (!error.empty())
+            throw DeviceError(error, m_sensor->isOpened() ? DeviceErrorKind::Failed : DeviceErrorKind::Disconnected);
+        try {
+            return m_dataCache.emplace(target, GoPxLSdk::GoJson(text)).first->second;
+        } catch (const std::exception& e) {
+            throw DeviceError(e.what(), DeviceErrorKind::Failed);
         }
-        return entry->second;
     }
 
-    void declareScope(const Gocator::ParameterTarget target)
-    {
-        const std::string scope = scopeName(target);
-        std::vector<gocator::ParameterLeaf> leaves;
-        try {
-            const GoPxLSdk::GoJson schema(m_sensor->getParametersSchema(target));
-            const GoPxLSdk::GoJson data(m_sensor->getParametersData(target));
-            m_dataCache[target] = data;
-            leaves = gocator::flattenResource(schema, data);
-        } catch (const std::exception& e) {
-            log(LogLevel::Warning,
-                "Gocator " + scope + " parameters could not be read: " + e.what());
-        } catch (...) {
-            log(LogLevel::Warning, "Gocator " + scope + " parameters could not be read.");
-        }
-        m_declaredCounts[scope] = leaves.size();
-        for (const auto& leaf : leaves)
-            declareLeaf(target, scope, leaf);
+    /** Everything about a leaf that Playground shows as the declaration itself. */
+    using LeafSignature = std::tuple<playground::ParameterType, std::string, std::string, std::string,
+                                     std::vector<std::string>, playground::ParameterLevel>;
 
-        if (leaves.empty() && m_accepting.load(std::memory_order_acquire)) {
+    [[nodiscard]] static LeafSignature signatureOf(const gocator::ParameterLeaf& leaf)
+    {
+        return {leaf.type, leaf.displayName, leaf.description, leaf.unit, leaf.group, leaf.level};
+    }
+
+    [[nodiscard]] const gocator::ParameterLeaf* storedLeaf(const Gocator::ParameterTarget target,
+                                                             const std::string& path) const
+    {
+        const auto scope = m_leaves.find(target);
+        if (scope == m_leaves.end()) return nullptr;
+        const auto leaf = scope->second.find(path);
+        return leaf == scope->second.end() ? nullptr : &leaf->second;
+    }
+
+    void scheduleRetryIfEmpty(const Gocator::ParameterTarget target)
+    {
+        if (m_leaves[target].empty() && m_accepting.load(std::memory_order_acquire)) {
             // The first read can fail transiently; retry until the scope appears. Once leaves
             // exist, subscriptions alone drive refreshes and this stops.
-            runLater([this, target, scope] {
-                if (m_accepting.load(std::memory_order_acquire) && m_declaredCounts[scope] == 0U)
-                    declareScope(target);
+            runLater([this, target] {
+                if (m_accepting.load(std::memory_order_acquire) && m_sensor && m_leaves[target].empty())
+                    refreshScope(target);
             }, std::chrono::seconds(1));
         }
     }
 
-    void declareLeaf(const Gocator::ParameterTarget target, const std::string& scope,
-                     const gocator::ParameterLeaf& leaf)
+    /**
+     * Reads schema and data of one scope and reconciles the declared leaves. When the leaf
+     * structure is unchanged, only the stored leaves are replaced (bounds, choices, access)
+     * and the change is reported, so the list stays put. Only a structural change removes
+     * the scope and declares the current leaves again.
+     */
+    void refreshScope(const Gocator::ParameterTarget target)
     {
+        const std::string scope = scopeName(target);
+        std::map<std::string, gocator::ParameterLeaf> fresh;
+        try {
+            m_sensor->invalidateParameterCache(target);
+            std::string error;
+            const std::string dataText = m_sensor->getParametersData(target, &error);
+            if (!error.empty()) throw DeviceError(error, DeviceErrorKind::Failed);
+            const GoPxLSdk::GoJson schema(m_sensor->getParametersSchema(target));
+            const GoPxLSdk::GoJson data(dataText);
+            m_dataCache[target] = data;
+            for (const auto& leaf : gocator::flattenResource(schema, data))
+                fresh.emplace(leaf.path, leaf);
+        } catch (const std::exception& e) {
+            log(LogLevel::Warning, "Gocator " + scope + " parameters could not be read: " + e.what());
+            scheduleRetryIfEmpty(target);
+            return;
+        } catch (...) {
+            log(LogLevel::Warning, "Gocator " + scope + " parameters could not be read.");
+            scheduleRetryIfEmpty(target);
+            return;
+        }
+
+        auto& stored = m_leaves[target];
+        bool structureSame = stored.size() == fresh.size();
+        if (structureSame) {
+            for (const auto& [path, leaf] : fresh) {
+                const auto current = stored.find(path);
+                if (current == stored.end() || signatureOf(current->second) != signatureOf(leaf)) {
+                    structureSame = false;
+                    break;
+                }
+            }
+        }
+        if (structureSame) {
+            stored = std::move(fresh);
+            parametersChanged();
+            scheduleRetryIfEmpty(target);
+            return;
+        }
+
+        m_dataCache.erase(target);
+        stored = std::move(fresh);
+        removeParameters(scope);
+        for (const auto& entry : stored)
+            declareLeaf(target, scope, entry.first);
+        scheduleRetryIfEmpty(target);
+    }
+
+    void declareLeaf(const Gocator::ParameterTarget target, const std::string& scope,
+                     const std::string& path)
+    {
+        const gocator::ParameterLeaf* stored = storedLeaf(target, path);
+        if (!stored) return;
+
         Parameter parameter;
-        parameter.name = leaf.path;
-        parameter.type = parameterType(leaf.type);
-        parameter.displayName = leaf.displayName;
-        parameter.description = leaf.description;
-        parameter.unit = leaf.unit;
+        parameter.name = path;
+        parameter.type = stored->type;
+        parameter.displayName = stored->displayName;
+        parameter.description = stored->description;
+        parameter.unit = stored->unit;
         parameter.group.push_back(scope);
-        parameter.group.insert(parameter.group.end(), leaf.group.begin(), leaf.group.end());
-        parameter.level = parameterLevel(leaf.level);
+        parameter.group.insert(parameter.group.end(), stored->group.begin(), stored->group.end());
+        parameter.level = stored->level;
         parameter.scope = scope;
 
         addParameter(parameter,
-            [this, target, leaf] {
+            [this, target, path] {
                 ParameterState state;
-                state.minimum = leaf.minimum ? std::make_optional(toParameterValue(*leaf.minimum)) : std::nullopt;
-                state.maximum = leaf.maximum ? std::make_optional(toParameterValue(*leaf.maximum)) : std::nullopt;
-                state.step = leaf.step ? std::make_optional(toParameterValue(*leaf.step)) : std::nullopt;
-                state.choices = leaf.choices;
-                const auto value = gocator::leafValue(leaf, cachedData(target));
+                const gocator::ParameterLeaf* leaf = storedLeaf(target, path);
+                if (!leaf) {
+                    state.unavailableReason = "This parameter is no longer available.";
+                    return state;
+                }
+                state.minimum = leaf->minimum;
+                state.maximum = leaf->maximum;
+                state.step = leaf->step;
+                state.choices = leaf->choices;
+                const auto value = gocator::leafValue(*leaf, cachedData(target));
                 if (!value) {
                     state.unavailableReason = "The sensor reported no value for this parameter.";
                     return state;
                 }
-                state.value = toParameterValue(*value);
+                state.value = *value;
                 state.readable = true;
                 // An unrepresentable schema bound refuses the write, as the former
                 // controller did, instead of silently dropping the constraint.
-                state.writable = !leaf.readOnly && leaf.observationError.empty();
-                if (!state.writable && !leaf.observationError.empty())
-                    state.unavailableReason = leaf.observationError;
+                state.writable = !leaf->readOnly && leaf->observationError.empty();
+                if (!state.writable && !leaf->observationError.empty())
+                    state.unavailableReason = leaf->observationError;
                 return state;
             },
-            [this, target, leaf](const ParameterValue& value) {
-                const gocator::ParameterLeafValue leafValue = value;
-                const std::string encoded = gocator::encodeLeafWrite(leaf, leafValue);
+            [this, target, path](const ParameterValue& value) {
+                const gocator::ParameterLeaf* leaf = storedLeaf(target, path);
+                if (!leaf)
+                    throw DeviceError("This parameter is no longer available.", DeviceErrorKind::NotFound);
+                const std::string encoded = gocator::encodeLeafWrite(*leaf, value);
                 if (encoded.empty())
                     throw DeviceError("The value cannot be encoded for GoPxL.", DeviceErrorKind::InvalidValue);
                 const Gocator::ParameterWriteResult result =
-                    m_sensor->setParameterValue(target, leaf.path, encoded);
+                    m_sensor->setParameterValue(target, path, encoded);
                 if (!result.applied) throw writeFailure(result);
                 m_dataCache.erase(target);
             });
-    }
-
-    void refreshScope(const Gocator::ParameterTarget target)
-    {
-        // The sensor changed this resource (maybe another client): drop the vendor cache and
-        // declare the scope again so appearing and vanishing leaves follow the new schema.
-        m_sensor->invalidateParameterCache(target);
-        m_dataCache.erase(target);
-        removeParameters(scopeName(target));
-        declareScope(target);
     }
 
     void onResourceChanged(const Gocator::ParameterTarget target)
@@ -395,9 +424,8 @@ private:
         try {
             auto builder = frameBuilder();
             GocatorFrameAnomalies anomalies;
-            GocatorFrameCaptureFacts facts;
-            const auto conversion = m_adapter.fillFrame(dataSet, builder, sequence, &anomalies, &facts);
-            for (const std::string& text : m_warnings.report(anomalies, m_single.load(std::memory_order_acquire)))
+            const auto conversion = m_adapter.fillFrame(dataSet, builder, sequence, &anomalies);
+            for (const std::string& text : gocator_warnings::anomalyWarnings(anomalies))
                 log(LogLevel::Warning, text);
             if (!conversion.hasParts) {
                 frameFailed(emptyDatasetReason(anomalies));
@@ -414,32 +442,15 @@ private:
     std::unique_ptr<Gocator> m_sensor;
     std::string m_targetId;
     GocatorDataSetGraphicsFrameAdapter m_adapter;
-    gocator_warnings::AnomalyWarnings m_warnings;
     std::atomic<bool> m_accepting{false};
-    std::atomic<bool> m_single{false};
     std::atomic<std::uint64_t> m_sequence{0};
     std::atomic<std::uint32_t> m_refreshPending{0};
     bool m_grabbing = false;
     Gocator::CallbackId m_grabCallbackId = 0;
     std::map<Gocator::ParameterTarget, GoPxLSdk::GoJson> m_dataCache;
-    std::map<std::string, std::size_t> m_declaredCounts;
+    /** Declared leaves per scope by parameter name; read/write lambdas look their leaf up here. */
+    std::map<Gocator::ParameterTarget, std::map<std::string, gocator::ParameterLeaf>> m_leaves;
 };
-
-[[nodiscard]] playground::DeviceInfo toDeviceInfo(const gocator_catalog::CatalogEntry& entry)
-{
-    playground::DeviceInfo info;
-    info.id = entry.id;
-    info.name = entry.name;
-    info.details = entry.details;
-    return info;
-}
-
-[[nodiscard]] std::string targetIdOf(const playground::DeviceInfo& info)
-{
-    for (const auto& [key, value] : info.details)
-        if (key == "Address") return value;
-    return info.id;
-}
 
 class GocatorPlugin final : public playground::DevicePlugin
 {
@@ -451,9 +462,9 @@ protected:
         const std::vector<Gocator::DeviceInfo> devices = m_discovery.discoverDevices(&error);
         m_devices = devices;
         if (!error.empty()) searchProblem(error);
-        std::vector<playground::DeviceInfo> result;
-        for (const auto& entry : gocator_catalog::catalog(devices))
-            result.push_back(toDeviceInfo(entry));
+        auto result = gocator_catalog::catalog(devices);
+        for (const auto& entry : result)
+            remember(entry);
         return result;
     }
 
@@ -473,21 +484,36 @@ protected:
         const std::string targetId = gocator::targetIdForEndpoint(connected.address, connected.controlPort);
         probe.close(false);
         if (connected.address.empty()) return std::nullopt;
-        Gocator::DeviceInfo device = connected;
-        device.address = connected.address;
-        const auto entries = gocator_catalog::catalog({device});
-        if (entries.empty() || entries.front().targetId != targetId) return std::nullopt;
-        return toDeviceInfo(entries.front());
+        const auto entries = gocator_catalog::catalog({connected});
+        if (entries.empty()) return std::nullopt;
+        playground::DeviceInfo entry = entries.front();
+        for (const auto& [key, value] : entry.details)
+            if (key == "Address" && value != targetId) return std::nullopt;
+        remember(entry);
+        return entry;
     }
 
     std::unique_ptr<playground::Device> createDevice(const playground::DeviceInfo& info) override
     {
-        return std::make_unique<GocatorDevice>(info, targetIdOf(info));
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto target = m_targets.find(info.id);
+        if (target == m_targets.end())
+            throw DeviceError("The Gocator device \"" + info.id + "\" is unknown; search again.",
+                              DeviceErrorKind::NotFound);
+        return std::make_unique<GocatorDevice>(target->second);
     }
 
 private:
+    /** Remembers where a returned device id connects, for as long as this plugin object lives. */
+    void remember(const playground::DeviceInfo& info)
+    {
+        for (const auto& [key, value] : info.details)
+            if (key == "Address") m_targets[info.id] = value;
+    }
+
     Gocator m_discovery;
     std::vector<Gocator::DeviceInfo> m_devices;
+    std::map<std::string, std::string> m_targets;
     mutable std::mutex m_mutex;
 };
 

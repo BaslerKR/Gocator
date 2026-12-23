@@ -291,6 +291,7 @@ if(GOCATOR_BUILD_PLAYGROUND_PLUGIN)
     playground_add_device_plugin(GocatorPlugin
         ID gocator
         NAME "Gocator"
+        SUBTITLE "LMI GoPxL"
         VERSION ${PROJECT_VERSION}
         DESCRIPTION "Discover and configure Gocator sensors, and acquire profile and surface data."
         SOURCES
@@ -311,7 +312,7 @@ if(GOCATOR_BUILD_PLAYGROUND_PLUGIN)
         target_include_directories(GocatorPluginLogicTests PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter"
             "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Plugin")
-        target_link_libraries(GocatorPluginLogicTests PRIVATE gocator_core GraphicsEngine::Contracts Qt6::Test)
+        target_link_libraries(GocatorPluginLogicTests PRIVATE gocator_core Playground::DevicePluginSDK Qt6::Test)
         if(WIN32)
             add_test(NAME GocatorPluginLogicTests COMMAND ${CMAKE_COMMAND} -E env
                 "QT_QPA_PLATFORM=offscreen"

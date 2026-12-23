@@ -6,25 +6,20 @@
  *
  * The conversion follows the former adapter exactly: nested objects become groups, read-only
  * is inherited, enum entries keep their raw GoPxL values for writes, and integer/float
- * decoding tolerates the numeric strings some firmware returns. This file uses only the
- * vendor JSON type, so it is testable without a sensor or the Playground SDK.
+ * decoding tolerates the numeric strings some firmware returns. Leaf types are the Plugin
+ * SDK's own parameter types; only the flattened leaf shape is local to this module.
  */
+
+#include <Playground/DevicePlugin.h>
 
 #include <GoPxLSdk/GoJson.h>
 
-#include <cstdint>
 #include <optional>
 #include <string>
-#include <variant>
 #include <vector>
 
 namespace gocator
 {
-
-enum class ParameterLeafType { Integer, Real, Boolean, Text, Choice };
-enum class ParameterLeafLevel { Basic, Advanced, Expert, Hidden };
-
-using ParameterLeafValue = std::variant<std::int64_t, double, bool, std::string>;
 
 struct ParameterLeaf {
     /** JSON pointer inside the resource, for example "/parameters/exposureSettings/singleExposure". */
@@ -34,12 +29,12 @@ struct ParameterLeaf {
     std::string unit;
     /** Labels of the nested schema objects above this leaf, outermost first. */
     std::vector<std::string> group;
-    ParameterLeafLevel level = ParameterLeafLevel::Basic;
-    ParameterLeafType type = ParameterLeafType::Text;
+    playground::ParameterLevel level = playground::ParameterLevel::Basic;
+    playground::ParameterType type = playground::ParameterType::Text;
     bool readOnly = false;
-    std::optional<ParameterLeafValue> minimum;
-    std::optional<ParameterLeafValue> maximum;
-    std::optional<ParameterLeafValue> step;
+    std::optional<playground::ParameterValue> minimum;
+    std::optional<playground::ParameterValue> maximum;
+    std::optional<playground::ParameterValue> step;
     /** Display entries for a Choice leaf, parallel to @ref choiceValues. */
     std::vector<std::string> choices;
     /** JSON-encoded raw GoPxL value per choice entry, used to encode a write. */
@@ -52,9 +47,9 @@ struct ParameterLeaf {
 std::vector<ParameterLeaf> flattenResource(const GoPxLSdk::GoJson& schema, const GoPxLSdk::GoJson& data);
 
 /** The current value of @p leaf in resource @p data, decoded per leaf type; nullopt when absent. */
-std::optional<ParameterLeafValue> leafValue(const ParameterLeaf& leaf, const GoPxLSdk::GoJson& data);
+std::optional<playground::ParameterValue> leafValue(const ParameterLeaf& leaf, const GoPxLSdk::GoJson& data);
 
 /** Encodes @p value as the JSON GoPxL accepts at the leaf path; empty when it cannot be encoded. */
-std::string encodeLeafWrite(const ParameterLeaf& leaf, const ParameterLeafValue& value);
+std::string encodeLeafWrite(const ParameterLeaf& leaf, const playground::ParameterValue& value);
 
 } // namespace gocator

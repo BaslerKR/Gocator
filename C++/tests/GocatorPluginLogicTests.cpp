@@ -7,8 +7,12 @@
 
 #include <GoPxLSdk/GoJson.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -65,8 +69,10 @@ private slots:
     void integerBoundOutOfRangeIsMarked();
     void catalogDeduplicatesEndpoints();
     void catalogStableIdentity();
-    void anomalyWarningsRateLimit();
+    void anomalyWarningsAllReported();
     void subscriptionRequiresConnection();
+    void disconnectCallbackFenced();
+    void parametersDataReportsClosedError();
 };
 
 void GocatorPluginLogicTests::resourceTreeStructure()
@@ -79,25 +85,25 @@ void GocatorPluginLogicTests::resourceTreeStructure()
     const auto* mode = findLeaf(scanner, "/parameters/mode");
     QVERIFY(scanMode && scanLength && intensity && name && mode);
 
-    QCOMPARE(scanMode->type, gocator::ParameterLeafType::Choice);
+    QCOMPARE(scanMode->type, playground::ParameterType::Choice);
     const std::vector<std::string> expectedChoices{"Profile", "Surface"};
     QCOMPARE(scanMode->choices, expectedChoices);
     const std::vector<std::string> expectedScanGroup{"Scan mode settings"};
     QCOMPARE(scanMode->group, expectedScanGroup);
     QVERIFY(!scanMode->readOnly);
-    QVERIFY(gocator::leafValue(*scanMode, GoJson(kScannerData)) == std::make_optional<gocator::ParameterLeafValue>(std::string("Profile")));
+    QVERIFY(gocator::leafValue(*scanMode, GoJson(kScannerData)) == std::make_optional<playground::ParameterValue>(std::string("Profile")));
 
-    QCOMPARE(scanLength->type, gocator::ParameterLeafType::Real);
+    QCOMPARE(scanLength->type, playground::ParameterType::Real);
     QCOMPARE(scanLength->unit, std::string("mm"));
     QVERIFY(scanLength->minimum && std::get<double>(*scanLength->minimum) == 1.0);
     QVERIFY(scanLength->maximum && std::get<double>(*scanLength->maximum) == 1000.0);
-    QVERIFY(gocator::leafValue(*scanLength, GoJson(kScannerData)) == std::make_optional<gocator::ParameterLeafValue>(20.0));
+    QVERIFY(gocator::leafValue(*scanLength, GoJson(kScannerData)) == std::make_optional<playground::ParameterValue>(20.0));
 
-    QCOMPARE(intensity->type, gocator::ParameterLeafType::Boolean);
-    QVERIFY(gocator::leafValue(*intensity, GoJson(kScannerData)) == std::make_optional<gocator::ParameterLeafValue>(true));
+    QCOMPARE(intensity->type, playground::ParameterType::Boolean);
+    QVERIFY(gocator::leafValue(*intensity, GoJson(kScannerData)) == std::make_optional<playground::ParameterValue>(true));
 
     QVERIFY(name->readOnly);
-    QVERIFY(gocator::leafValue(*name, GoJson(kScannerData)) == std::make_optional<gocator::ParameterLeafValue>(std::string("scanner-0")));
+    QVERIFY(gocator::leafValue(*name, GoJson(kScannerData)) == std::make_optional<playground::ParameterValue>(std::string("scanner-0")));
     QVERIFY(mode->readOnly);
 
     const auto sensor = gocator::flattenResource(GoJson(kSensorSchema), GoJson(kSensorData));
@@ -109,7 +115,7 @@ void GocatorPluginLogicTests::resourceTreeStructure()
     QVERIFY(exposure->minimum && std::get<std::int64_t>(*exposure->minimum) == 10);
     QVERIFY(exposure->maximum && std::get<std::int64_t>(*exposure->maximum) == 100000);
     const auto exposureValue = gocator::leafValue(*exposure, GoJson(kSensorData));
-    const std::optional<gocator::ParameterLeafValue> expectedExposureValue(std::int64_t(1000));
+    const std::optional<playground::ParameterValue> expectedExposureValue(std::int64_t(1000));
     QVERIFY(exposureValue == expectedExposureValue);
 }
 
@@ -129,7 +135,7 @@ void GocatorPluginLogicTests::resourceWriteEncoding()
     QCOMPARE(gocator::encodeLeafWrite(*intensity, std::string("yes")), std::string{});
 
     gocator::ParameterLeaf text;
-    text.type = gocator::ParameterLeafType::Text;
+    text.type = playground::ParameterType::Text;
     const std::string quoted = std::string("\"a\\\"b\\n\"");
     QVERIFY(gocator::encodeLeafWrite(text, std::string("a\"b\n")) == quoted);
 }
@@ -146,7 +152,7 @@ void GocatorPluginLogicTests::integerDecoding()
         return leaf ? gocator::leafValue(*leaf, GoJson(data)) : std::nullopt;
     };
 
-    using Expected = std::optional<gocator::ParameterLeafValue>;
+    using Expected = std::optional<playground::ParameterValue>;
     QVERIFY(valueOf(R"({"position": 7})") == Expected(std::int64_t{7}));
     QVERIFY(valueOf(R"({"position": 2.9})") == Expected(std::int64_t{2}));
     QVERIFY(valueOf(R"({"position": "42"})") == Expected(std::int64_t{42}));
@@ -189,10 +195,15 @@ void GocatorPluginLogicTests::catalogDeduplicatesEndpoints()
     };
     const auto entries = gocator_catalog::catalog(devices);
     QCOMPARE(entries.size(), std::size_t{3});
-    QCOMPARE(entries[0].targetId, std::string("10.0.0.5"));
     QCOMPARE(entries[0].id, std::string("4021-111"));
-    QCOMPARE(entries[1].targetId, std::string("10.0.0.6"));
-    QCOMPARE(entries[2].targetId, std::string("10.0.0.6:3602"));
+    const auto addressOf = [](const playground::DeviceInfo& entry) {
+        for (const auto& [key, value] : entry.details)
+            if (key == "Address") return value;
+        return std::string{};
+    };
+    QCOMPARE(addressOf(entries[0]), std::string("10.0.0.5"));
+    QCOMPARE(addressOf(entries[1]), std::string("10.0.0.6"));
+    QCOMPARE(addressOf(entries[2]), std::string("10.0.0.6:3602"));
     QCOMPARE(entries[2].id, std::string("4021-222"));
 
     bool addressInDetails = false;
@@ -226,7 +237,7 @@ void GocatorPluginLogicTests::catalogStableIdentity()
     QVERIFY(virtuals[0].id != virtuals[1].id);
 }
 
-void GocatorPluginLogicTests::anomalyWarningsRateLimit()
+void GocatorPluginLogicTests::anomalyWarningsAllReported()
 {
     const auto oneRangeAnomaly = [] {
         GocatorFrameAnomalies anomalies;
@@ -242,20 +253,20 @@ void GocatorPluginLogicTests::anomalyWarningsRateLimit()
         return anomalies;
     };
 
-    gocator_warnings::AnomalyWarnings warnings;
-    const auto first = warnings.report(oneRangeAnomaly(), false);
-    QCOMPARE(first.size(), std::size_t{1});
-    QVERIFY(first.front().find("truncated") != std::string::npos);
-    QVERIFY(first.front().find("640x480") != std::string::npos);
-    QVERIFY(first.front().find("published") != std::string::npos);
-    // Live repeats are admitted again only at the hundredth occurrence.
-    for (int index = 0; index < 98; ++index)
-        QVERIFY(warnings.report(oneRangeAnomaly(), false).empty());
-    QCOMPARE(warnings.report(oneRangeAnomaly(), false).size(), std::size_t{1});
+    // Device::log() combines repeated messages, so every anomaly is composed every time;
+    // there is no Live/Single admission counting in the plugin any more.
+    for (int index = 0; index < 3; ++index) {
+        const auto texts = gocator_warnings::anomalyWarnings(oneRangeAnomaly());
+        QCOMPARE(texts.size(), std::size_t{1});
+        QVERIFY(texts.front().find("truncated") != std::string::npos);
+        QVERIFY(texts.front().find("640x480") != std::string::npos);
+        QVERIFY(texts.front().find("published") != std::string::npos);
+    }
 
-    // Single reports every dataset.
-    for (int index = 0; index < 3; ++index)
-        QCOMPARE(warnings.report(oneRangeAnomaly(), true).size(), std::size_t{1});
+    // Overflow occurrences are expanded into one text each.
+    auto overflow = oneRangeAnomaly();
+    overflow.rangeOverflowByReason[static_cast<std::size_t>(GocatorRangeRejection::Reason::TruncatedData)] = 2;
+    QCOMPARE(gocator_warnings::anomalyWarnings(overflow).size(), std::size_t{3});
 }
 
 void GocatorPluginLogicTests::subscriptionRequiresConnection()
@@ -275,6 +286,63 @@ void GocatorPluginLogicTests::subscriptionRequiresConnection()
     sensor.invalidateParameterCache(Gocator::ParameterTarget::Sensor);
     sensor.invalidateParameterCache(Gocator::ParameterTarget::System);
     QVERIFY(!notified);
+}
+
+
+void GocatorPluginLogicTests::disconnectCallbackFenced()
+{
+    // SetDisconnectHandler(nullptr) does not promise to wait for a running handler, so the
+    // core fences it: unsubscribe returns only after the callback ended, and no callback
+    // runs after that. The callback below blocks until the test releases it.
+    Gocator sensor;
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool release = false;
+    std::atomic<int> entered{0};
+    std::atomic<int> finished{0};
+    sensor.installSubscriptionCallbacksForTest({}, [&] {
+        entered.fetch_add(1);
+        {
+            std::unique_lock<std::mutex> lock(gateMutex);
+            gateCv.wait(lock, [&] { return release; });
+        }
+        finished.fetch_add(1);
+    });
+
+    std::thread notifyThread([&] { sensor.notifyDisconnectedForTest(); });
+    while (entered.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    std::atomic<bool> unsubscribed{false};
+    std::thread unsubscribeThread([&] {
+        sensor.unsubscribeFromParameterChanges();
+        unsubscribed.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    QVERIFY(!unsubscribed.load());
+
+    {
+        std::lock_guard<std::mutex> lock(gateMutex);
+        release = true;
+    }
+    gateCv.notify_all();
+    notifyThread.join();
+    unsubscribeThread.join();
+    QVERIFY(unsubscribed.load());
+    QCOMPARE(finished.load(), 1);
+
+    // After unsubscribe returned, no further callback reaches the owner.
+    sensor.notifyDisconnectedForTest();
+    sensor.notifyResourceChangedForTest(Gocator::ParameterTarget::Scanner);
+    QCOMPARE(finished.load(), 1);
+}
+
+void GocatorPluginLogicTests::parametersDataReportsClosedError()
+{
+    // A read on a closed device reports its reason instead of only an empty document.
+    Gocator sensor;
+    std::string error = "unchanged";
+    QCOMPARE(sensor.getParametersData(Gocator::ParameterTarget::Scanner, &error), std::string("{}"));
+    QVERIFY(error.find("disconnected") != std::string::npos);
 }
 
 QTEST_MAIN(GocatorPluginLogicTests)
