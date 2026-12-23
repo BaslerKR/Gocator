@@ -137,6 +137,7 @@ protected:
         }
         m_grabbing = true;
         parameterChanged("runningState", "System");
+        scheduleGrabCheck();
     }
 
     void stop() override
@@ -389,6 +390,7 @@ private:
         if (!m_accepting.load(std::memory_order_acquire)) return;
         if (target == Gocator::ParameterTarget::System) {
             parameterChanged("runningState", "System");
+            runLater([this] { checkGrabStopped(); });
             return;
         }
         const std::uint32_t bit = target == Gocator::ParameterTarget::Scanner ? 1U : 2U;
@@ -403,6 +405,36 @@ private:
     {
         if (!m_accepting.load(std::memory_order_acquire)) return;
         deviceLost("The Gocator connection was lost.");
+    }
+
+    // A sensor that stops itself (for example at the end of an emulator replay, or
+    // stopped by another client) sends no more datasets but also no disconnect.
+    // Poll the running state while grabbing so Live ends with captureFailed instead
+    // of staying silent; the System subscription above only makes this sooner.
+    void scheduleGrabCheck()
+    {
+        runLater([this] {
+            if (checkGrabStopped()) return;
+            scheduleGrabCheck();
+        }, std::chrono::seconds(2));
+    }
+
+    /** @return true when grabbing ended here (the watchdog must not reschedule). */
+    bool checkGrabStopped()
+    {
+        if (!m_accepting.load(std::memory_order_acquire) || !m_grabbing || !m_sensor) return true;
+        try {
+            if (m_sensor->systemState().running != Gocator::SystemState::Running::Running)
+            {
+                // Leave m_grabbing set: the stop() that follows captureFailed must still
+                // run the sensor stop so the core clears its grabbing state.
+                captureFailed("The Gocator stopped capturing.");
+                return true;
+            }
+        } catch (...) {
+            // A lost connection is reported through onDisconnected instead.
+        }
+        return false;
     }
 
     // Frames ----------------------------------------------------------------------------------
