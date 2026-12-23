@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Port the Playground device plugin to Plugin SDK v1 (`sdk-v1` branch): one `playground_add_device_plugin()` package with the standard panel instead of the former controller/QML package. External setting changes now arrive by subscription and refresh the declared parameters (leaves that appear or vanish are redeclared; no polling, no stale cache), a lost connection ends the session through the GoSystem disconnect handler, typing an address or `address:port` connects directly, and a dataset that yields no frame fails Single at once with its reason. Device ids are model + serial with the address in the details. The repository now builds and tests standalone against an installed SDK, Qt and the bundled GoPxL SDK.
+
 - Add standalone core GitHub Actions validation across Linux, Windows and macOS (`core-validation.yml` and `.github/scripts/check_core.py`) covering the core CTest roster against the bundled GoPxL SDK.
 
 - Publish immutable capture metadata and the matching package-scoped frame field dictionary on each Gocator `DeviceFrame`: stamp frame index and timestamp use the standard fields, while the GDP dataset identifier and controller delivery sequence use distinct vendor fields so neither is reported as a sensor frame ID or timestamp. `gocator.deliverySequence` is the dataset callback delivery index and still advances across a skipped dataset, while `DeviceFrame.frameSeq` counts only published frames.

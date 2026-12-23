@@ -9,14 +9,14 @@ Gocator is a C++17 acquisition and configuration facade for LMI Gocator sensors 
 - Configure scan length, scan mode, exposure, intensity, and uniform spacing.
 - Read parameter schemas and values or write individual scanner and sensor parameters through the REST resources; scanner resources include firmware-exposed motion and alignment settings.
 - Preserve schema-provided numeric precision and increments in the typed parameter descriptors consumed by the host device panel, including sub-unit spacing values.
-- Answer exact live-connection parameter queries through the optional `IDeviceParameterQuery` capability with bounded revision-bound System/Scanner/Sensor pages and no public-inventory fallback.
-- Ship a widget-free Playground device package whose contract-2 full-panel QML (`Utility/PlaygroundAdapter/Package/Payload/ui/DevicePanel.qml`, composed from Playground.UI) owns the session panel over the host `devicePanel` bridge; the host safety frame and native fallback panel stay host-owned.
+- Ship a Playground Plugin SDK v1 device package (`playground_add_device_plugin()`): the standard host panel shows System/Scanner/Sensor parameters with their schema groups, levels and units, and capture runs Live or as a Single dataset.
+- Subscribe the Scanner and Sensor resources while connected: setting changes made by another client (or a scan-mode change that adds/removes leaves) refresh the declared parameters instead of being read from a stale cache.
 
 ## Requirements
 
 - CMake 3.20 or newer and a C++17 compiler.
 - A GoPxL SDK whose headers and libraries match the target operating system, architecture, compiler, and build configuration.
-- Qt 6 Core and Concurrent only when the Playground device plugin is built; no Qt Widgets, `Playground::UI` (DesignSystem) library or OpenGL dependency.
+- The installed Playground Plugin SDK and a Qt 6.12.0 kit when the Playground device plugin is built. Plugin code includes no Qt header; Qt is needed only to build the SDK runtime part and the tests.
 
 The repository-local SDK layout is documented in [GoPxL-SDK/README.md](GoPxL-SDK/README.md). Set `GOPXL_SDK_DIR` to another compatible SDK root when necessary. Automatic selection supports only the architectures represented by the bundled directories and resolves Debug separately under multi-config generators. `GOPXL_PLATFORM_DIR` overrides the automatic directory for every configuration; the caller is then responsible for supplying a configuration-compatible SDK directory.
 
@@ -31,9 +31,9 @@ target_link_libraries(consumer PRIVATE gocator_core)
 
 Configuring the core never searches for or links Qt. There is no widget target: the Playground device package is widget-free and the host device panel owns discovery, connect, Single, Live and feature browsing. The scan settings the retired widget applied before a grab are ordinary typed parameters; a consumer writes them through the same `setParameterValue` route before `source.start`.
 
-The optional Playground adapter is disabled by default. Enable `GOCATOR_BUILD_PLAYGROUND_ADAPTER` only when the neutral GraphicsEngine contract target is available. Consumers that want owned frames include `Utility/PlaygroundAdapter/GocatorGraphicsFrameStream.h` and link `Gocator::PlaygroundAdapter`; GDP conversion stays in `GocatorDataSetGraphicsFrameAdapter`.
+The optional Playground adapter is disabled by default. Enable `GOCATOR_BUILD_PLAYGROUND_ADAPTER` only when the neutral GraphicsEngine contract target is available (the installed Plugin SDK provides it). Consumers that want owned frames link `Gocator::PlaygroundAdapter` and call `GocatorDataSetGraphicsFrameAdapter::fillFrame()` on a `GraphicsFrameBuilder`; GDP conversion stays there.
 
-The optional Playground device plugin is a separate MODULE. Enable `GOCATOR_BUILD_PLAYGROUND_PLUGIN` only when `Playground::DeviceRuntimeContract` and the adapter are available; the plugin links Qt Core and Concurrent only. Package identity lives in `Utility/PlaygroundAdapter/Package/Package.cmake` as quoted `set(PLAYGROUND_PLUGIN_* ...)` assignments; the MODULE must set `PLAYGROUND_PLUGIN_PACKAGE` and include `DeviceRuntime/Contract/DeviceRuntime.h`. The host emits `plugin.json` from that identity plus `DeviceRuntime.h`.
+The Playground device plugin is built against the installed Plugin SDK v1 with one `playground_add_device_plugin()` call in `C++/CMakeLists.txt`. Enable `GOCATOR_BUILD_PLAYGROUND_PLUGIN` (which enables the adapter) and point `CMAKE_PREFIX_PATH` at the installed SDK and Qt. The plugin sources include only `<Playground/DevicePlugin.h>`, the neutral GraphicsEngine headers and vendor headers; the SDK owns the device thread, Single, busy refusal, lifetimes and log limits.
 
 ## Acquisition Contract
 
@@ -58,7 +58,7 @@ if (!devices.empty()) {
 
 Grab callbacks run on the module's receive path. Keep callbacks bounded and dispatch connection or acquisition commands to another thread so the receive path can finish before Stop or Disconnect drains it. Avoid synchronous logging or GUI access there. `grab()` returns whether reception started, including finite grabs that finish before the caller observes the grabbing state. Disconnect settles the local connection and GDP state before publishing status changes. If device Stop fails, `close(true)` reports that failure after disconnecting. A timed-out Stop is never resent during teardown. Frame delivery snapshots an immutable atomically replaced `FrameConsumer` slot at the delivery point, so clearing or replacing the consumer does not destroy captures retained by an invocation already in flight; only installation allocates.
 
-Each delivered `DeviceFrame` carries an immutable checked capture metadata block and its matching package-scoped frame field dictionary. The controller provides dictionary revision 2 for package `gocator` with the standard `capture.frameId` and `capture.timestampTicks` fields plus vendor fields `gocator.datasetId` and `gocator.deliverySequence`. `capture.frameId` is the stamp frame index and `capture.timestampTicks` is the raw stamp timestamp in its native tick unit, both present only when the dataset contains a stamp message; absent values are omitted and valid zero values are retained. `gocator.datasetId` is the dataset identifier of the published frame's primary message, and `gocator.deliverySequence` is the zero-based Gocator dataset callback delivery index when supplied. The Gocator callback index advances for every received GoPxL dataset, including a skipped dataset that produces no published frame; `DeviceFrame.frameSeq` instead counts only frames published to the consumer, so the two values can diverge after a skipped dataset. A dataset identifier is never reported as the sensor frame ID or timestamp, and host time is never substituted. The existing `DeviceFrame.frameSeq`, source index and legacy `GraphicsFrame` frame ID fallback semantics remain unchanged.
+Each delivered `GraphicsFrame` carries its capture facts in the frame itself: `metadata.frameId` is the stamp frame index (falling back to the primary message dataset id), every resource capture time is the raw stamp timestamp in its native tick unit (`GraphicsClock::Device`, ticks only), and the frame attributes `gocator.datasetId` and `gocator.deliverySequence` hold the primary message dataset identifier and the zero-based dataset callback delivery index. Stamp facts are present only when the dataset contains a stamp message; absent values stay unset and valid zero values are retained. The delivery sequence advances for every received GoPxL dataset, including a skipped dataset that produces no published frame. A dataset identifier is never reported as the sensor frame ID or timestamp, and host time is never substituted.
 
 Parameter schema, data, and write methods perform synchronous REST requests. A GUI or latency-sensitive consumer must move those calls off its event thread and define its own timeout and cancellation behavior.
 
@@ -76,45 +76,79 @@ software-trigger REST routes from other Gocator SDK generations.
 | `Client`, managed `Resource`/`ResourceManager`, `SensorPath`, disconnect handlers | SDK infrastructure; arbitrary resource traversal, subscriptions, multi-sensor selection and automatic disconnect recovery are not exposed as consumer commands by this facade. |
 | Software trigger | No dedicated command in the supported `GoSystem` API. No inferred REST endpoint or simulated trigger is added. |
 
-The optional adapter exposes `IDeviceParameterControl` for the **System** scope: `runningState` is a read-only enumeration (`ready`, `running`, `conflict`), and `quickEditEnabled` is a read/write boolean. The host device panel and callable path use the same core SDK functions. Targets contain a controller identity and connection generation; observations have revisions, and writes validate a fresh observation before SDK dispatch. Completion preserves actual readback, or an acknowledged/uncertain effect when the SDK or follow-up observation fails.
+The Plugin SDK v1 device declares three parameter scopes with the same names and JSON-pointer parameter names as before: `System` (`runningState`, read-only choice `ready`/`running`/`conflict`, and `quickEditEnabled`, a writable boolean that suppresses recalculation of existing scan data during edits; it is not a trigger or acquisition mode, and no automatic enable/disable is performed), `Scanner` and `Sensor` (every schema leaf with its group path, visibility level, unit, bounds, step and enum choices; read-only leaves, inherited or direct, cannot be written). There are no commands: GoSystem exposes no software trigger, and none is inferred. Parameters and writes work during Live and Single; the sensor decides whether a write is accepted while running, and a refused write keeps the GoPxL reason (an uncertain dispatch is reported as failed with unknown effect).
 
-The same controller implements the optional read-only `IDeviceParameterQuery` interface (`Playground.IDeviceParameterQuery/1.0`). A query resolves only the requested live connection identity and optional exact, case-sensitive scope (`System`, `Scanner`, `Sensor`) and exact name. An unmatched or unknown scope/name or wildcard text returns an empty successful page; it is never treated as a pattern or alias. Pages copy at most 128 descriptors in stable owner order with preserved access, units, errors, values, revisions and empty selector context, plus an optional continuation bound to the exact filter, the nonzero coherent inventory revision and the next offset. The coherent revision advances only when the connection generation changes or the ordered exact targets change — when a leaf is added, removed or reordered (even below another leaf's maximum revision) or a target's selectors change; a value, raw encoding, bounds, enum entries or other descriptor-field change advances only that leaf's revision and keeps a continuation valid. It never wraps back to a reused value, and each page still copies descriptors from a fresh observation. A selected observation is staged and committed only after every selected scope reads successfully, so a failure in a later scope cannot leave earlier-scope changes committed under the previous revision; a reconnect commits its invalidation before the reads. Stale continuations and offsets at or past the match count complete with a read-only `Conflict` page, revision exhaustion completes with a read-only `BackendFailure` page, and read-only failures carry no descriptors or continuation. A scoped query observes only its requested resource scope (not the unrelated resource or System state) and never calls `IDeviceParameterControl::requestParameters` as a fallback. Admission uses the same parameter-control scheduling, busy, disconnected and exactly-once callback policy, and queries change no selector, connection or acquisition state. The optional batch, event and structured-value capabilities are not implemented.
+While connected, the plugin subscribes the Scanner and Sensor resources (and, best-effort, `/system`). A notification arrives on a vendor thread under a vendor lock; the plugin only queues a refresh with `runLater()` on its device thread, drops the vendor cache, and redeclares that scope, so leaves that appear or vanish (for example after a scan-mode change) and values changed by another client are picked up without polling. Unsubscribing happens before `close()` returns, and a disconnect reported by `GoSystem::SetDisconnectHandler` ends the session as lost; a close or stop the plugin started itself is not reported as a loss. The scan engine id is detected once per connection and cached, and parameter reads take values from the cached resource document with `GoJson::At` (one fetch per scope per read sweep) instead of re-reading the engine or re-parsing per parameter. If the first schema read of a scope fails or is empty, declaration retries once a second until leaves appear; subscriptions drive everything after that.
 
-The same adapter exposes `IDeviceConnectionControl` for discovery, connect and disconnect. Targets come from the cached discovery catalog; `targetId` is the sensor address for the default control port and `address:port` for a non-default port. The model, serial and virtual flag are descriptive attributes. A non-default control port is also published as an identity attribute because the Host hashes the full attribute set. A single default-port record with unchanged model, serial, virtual and address attributes keeps its previous stable ID; merging previously duplicate endpoint records can intentionally change or retire those IDs. Discovery logs every reported device, and connection targets require an address, usable control and GDP ports, and a local device without an address conflict. `connectionId` is a controller-scoped connection generation, so an id from an earlier connection is refused as stale. Discovery is refused while connected or grabbing. Single and Live use the standard lifecycle over the same acquisition facade: `device.single` calls `grab(1)` and completes after its frame is delivered, or at once with a failure that carries the reason when the frame context refuses the frame (`ClassRefused`, `Capacity`, or a cold `ClassNotPrepared`), without waiting for the 30 s deadline or for the acquisition to end, while `device.live-start`/`device.live-stop` call `grab()` and `stop()`. `source.start`/`source.stop` share that authority and never issue a second start. An already-running GoPxL system is reused without changing its existing GDP output configuration, so active Emulator replay does not produce a duplicate Start refusal or lose another client's outputs. The replay owner must provide a usable output, and local Single/Live stop leaves replay started by another client running. A local Start assumes exclusive control of GDP output configuration; clients that may start concurrently must attach to an already-running system instead. Single while Live is refused with "Stop Live before a single grab." and a second Single is refused while the first is in flight; neither refusal has an effect. Discovery, connect and disconnect share one module control gate for API-driven lifecycle operations, and one acquisition reservation serializes `source.start` with live start so neither issues a second grab. A busy gate refuses with `busy` and an explicit reason.
-
-Commands and Scanner/Sensor typed API targets remain explicitly unsupported; the existing Scanner/Sensor resource editors in the host device panel remain available.
-
-Initial schemas, values and device labels are fetched on a worker. Only copied JSON updates the host device panel. Requests arriving during a read are coalesced into a follow-up read, with schema rebuilds taking priority over value-only refreshes. The static System category remains present with unavailable values after an initial observation failure and can recover on a value refresh. System writes are serialized with connection destruction; this does not turn two remote SDK observations into an atomic device snapshot or establish a settings-to-frame fence. Structured arrays and unsupported schema types are not converted into speculative editors.
-
-Acquisition output setup reports at most one operational failure per attempt. The optional package-wide diagnostic sink receives only the failed preparation, enable or registration stage. A concise warning names the stage when no sink is installed. The observation omits SDK exception text and device identities. A source selection or state check failure aborts before the first output write. An enable or registration failure is observed and acquisition can continue with the existing outputs. If the scanner scan mode cannot be read or is not Profile or Surface, preparation is reported as failed and no output is changed. Live scanner Image mode is not mapped to a Profile output; an already-running stream and replay use their existing selection paths. The deliberately tolerated remove-all exception produces no observation. The module copies the sink when each session is created, and the owner keeps it valid until sessions and producer work have stopped.
+Discovery dedupes endpoints exactly as before and publishes a stable device id from model and serial number (the address alone for virtual or serial-less sensors), with the connect address (including a non-default control port) in the details. Typing an `address` or `address:port` that discovery cannot reach resolves through `findDevice()`: the plugin connects once, reads the sensor identity, disconnects, and returns the same catalog entry. Acquisition follows the SDK lifecycle over the same facade: Live and Single both call `grab()`; the SDK ends a Single at the first delivered frame or failed frame and then stops. A dataset with no usable image or range fails that frame with the reason instead of leaving Single waiting. An already-running GoPxL system is attached without changing its GDP output configuration, and stop only stops the sensor when this session started it, so a second client (or emulator replay started elsewhere) keeps running. Output preparation, enable and registration failures that do not stop the capture are log warnings naming the stage; a preparation failure still fails the grab with its reason.
 
 When a GoPxL PC instance or Emulator replays data without a scan engine, output setup selects one authoritative data source instead of a scanner output. It prefers profile range sources, falls back to surface range sources, and uses an image source only when no range source exists. When a dataset contains a usable range candidate and a valid image, the adapter publishes both in one `GraphicsFrame` whose components share one planned frame-storage lease; with a damaged image the fitted image is published beside the range. The adapter never drops data for a validation reason: every image and range part of a dataset is fitted into a valid GraphicsEngine layout and published (the first of each kind as `image` and `range`, further ones as `image-N` and `range-N`, at most eight per kind), and a refused storage plan (`ClassRefused`, `Capacity`, `NoReadyCredit`) drops the whole frame once. Common Mono, Bayer, RGB/BGR and RGBA/BGRA formats map to their GraphicsEngine formats, including the GEV 12-packed Mono and Bayer layouts; any other format, an odd-width 4:2:2 image, or an array whose item size is not a supported range sample publishes its raw bytes as Mono8 with one source row per image row. A short buffer is planned at its declared size, the bytes that exist are copied and the rest is zero-filled (range samples are zero and marked invalid); a narrow or padded stride is copied row by row into a valid stride; a sample grid that differs from the declared grid is copied where the two overlap; declared dimensions of zero fit the delivered array. Only a part with no bytes at all is absent. Word-aligned Mono and Bayer samples retain their declared bit width and alignment. Discovered control ports are retained for address-based connections; an unknown address uses the GoPxL default control port, while an address with multiple non-default endpoints requires an explicit port.
 
-Every anomaly is counted in a fixed-capacity per-dataset record (`GocatorFrameAnomalies`, eight observations per side plus per-reason overflow counters, no per-frame allocation) and reported through the optional range and image sinks: a dataset without a supported range message, an absent part, a part that was fitted (unsupported format, short buffer, stride or grid mismatch, odd width, wrong pixel size) and a refused destination. The retained flags tell whether the frame, image and range were published. Single reports each observed anomaly. Live samples the first and every hundredth occurrence per reason in an acquisition. These observations are independent of output setup failures and detailed capture.
+Every anomaly is counted in a fixed-capacity per-dataset record (`GocatorFrameAnomalies`, eight observations per side plus per-reason overflow counters, no per-frame allocation) and logged as a warning by the device plugin: a dataset without a supported range message, an absent part, a part that was fitted (unsupported format, short buffer, stride or grid mismatch, odd width, wrong pixel size) and a refused destination. The retained flags tell whether the frame, image and range were published. Single reports each observed anomaly; Live samples the first and every hundredth occurrence per reason. These observations are independent of output setup failures.
 
 ## Validation
 
-`GOCATOR_BUILD_TESTS=ON` builds the controller, adapter and parameter-loopback tests; no widget test remains. A successful build establishes only compile/link compatibility; discovery, REST configuration, profile/surface payloads, reconnect behavior, and throughput require validation with the intended SDK package and sensor firmware.
+`GOCATOR_BUILD_TESTS=ON` builds the core tests (output preparation, selection, connection state), the frame-conversion tests and the plugin-logic tests (parameter tree flattening/encoding, catalog identity, anomaly-warning admission, closed-device subscription calls). All tests run offscreen and need no sensor. A successful build establishes only compile/link compatibility; discovery, REST configuration, profile/surface payloads, subscription delivery, reconnect behavior, and throughput require validation with the intended SDK package and sensor firmware (or the GoPxL emulator on Windows).
+
+## Emulator validation on Windows
+
+No GoPxL emulator runs on macOS or Linux here, so the sensor paths are proven
+on a Windows machine with the GoPxL emulator (a virtual 4021-class sensor).
+Build and test first (next section), then:
+
+1. Start the emulator, load a recording and press Play so datasets flow. Note
+   the emulator address the GoPxL tools show for this instance.
+2. In Playground, add the Gocator plugin. Discovery should list the virtual
+   sensor once; if the emulator is not reachable by broadcast discovery, type
+   its `address` (or `address:port` for a non-default control port) instead.
+   Expected: one entry named after model/serial, address in the details, and
+   opening it succeeds within the vendor connect timeout. A wrong port or a
+   silent address ends as "not found" after that timeout (up to about two
+   minutes for a silently dropping address, fast for a refused port).
+3. Open the session and check the parameters: System shows the running state
+   and Quick edit; Scanner and Sensor show their schema leaves grouped with
+   units and bounds. Change the exposure in the emulator/second client.
+   Expected: the Playground value follows within about a second without
+   reopening the session. Change the scan mode in the second client.
+   Expected: leaves that only exist in the other mode appear or vanish in the
+   panel; the session stays open.
+4. Start Live. Expected: range (and image, if the recording has one) frames
+   arrive and the 3D view updates. Stop the emitter in the second client;
+   expected: no new frames and a warning in the log, the session stays open
+   until the connection itself drops, which ends it as lost. Local Stop must
+   never pause the emulator replay owned by the second client.
+5. Stop Live, then Single. Expected: exactly one dataset is delivered and
+   capture stops by itself. Pause the replay before a Single with a dataset
+   that contains no usable image or range; expected: the Single fails at once
+   with that reason instead of waiting for the 30 s timeout.
+6. Open a second Playground session to the same emulator while the first is
+   Live. Expected: it attaches without a duplicate-start refusal, and stopping
+   it leaves the first session (and the replay) running.
+7. Write one harmless Scanner parameter (for example the exposure) and read it
+   back; restore the original value afterwards. Expected: the write is
+   accepted while Live is running or refused with the GoPxL reason, and the
+   readback shows the sensor state. Never write firmware, applets, network
+   settings or user sets during this check.
 
 ## Installed consumer SDK plugin build
 
-Build the existing plugin project using this repository, an installed Plugin
-SDK, the matching Qt kit and its vendor SDK. No consumer source tree or
-renderer is needed. The plugin switch enables its adapter and vendor SDK
-implementation; no widget or theme installation is pulled into the package.
+Build the plugin project using this repository alone, an installed Plugin
+SDK, the matching Qt kit and its (bundled) vendor SDK. No Playground checkout
+or consumer source tree is needed; every test in the repository runs in this
+configuration.
 
 ```sh
-cmake -S C++ -B build/plugin -DCMAKE_PREFIX_PATH="<PluginSDK>;<Qt-prefix>" -DCMAKE_CONFIGURATION_TYPES=Release -DCMAKE_BUILD_TYPE=Release -DGOCATOR_BUILD_PLAYGROUND_PLUGIN=ON -DGOCATOR_BUILD_TESTS=ON
-cmake --build build/plugin --config Release --parallel 4
-ctest --test-dir build/plugin -C Release --output-on-failure
-cmake --build build/plugin --config Release --target GocatorPluginPackageStage
+cmake -S C++ -B build/plugin -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=<PluginSDK>;<Qt-prefix>" -DGOCATOR_BUILD_PLAYGROUND_PLUGIN=ON -DGOCATOR_BUILD_TESTS=ON
+cmake --build build/plugin --parallel 4
+QT_QPA_PLATFORM=offscreen ctest --test-dir build/plugin --output-on-failure
 ```
 
 Supply the existing vendor SDK options when it is not in the documented default
-location. The generated package is `build/plugin/packages/Release/plugins/<id>/current`
-on multi-configuration generators and retains the module-owned runtime layout.
-It includes the manifest, icon and SDK identity. Staging reconciles only this
-generated package. Use a fresh build directory or explicitly update
+location. The generated package is `build/plugin/packages/Release/plugins/gocator/current`.
+It includes the manifest, icon, SDK identity and the GoPxL runtime libraries
+under `runtime/`; the former package-only `ui/DevicePanel.qml` is gone because
+the SDK standard panel replaces it, and the release-only build stages the
+Release vendor libraries. Use a fresh build directory or explicitly update
 `PlaygroundPluginSDK_DIR` when selecting another SDK. This Release software
 gate does not establish physical-device, Debug or cross-platform acceptance.
 Set `CMAKE_BUILD_TYPE=Release` for a single-configuration generator. The staged
