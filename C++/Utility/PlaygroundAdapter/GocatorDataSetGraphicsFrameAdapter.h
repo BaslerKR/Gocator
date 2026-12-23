@@ -101,8 +101,6 @@ struct GocatorFrameCaptureFacts {
     std::optional<std::uint64_t> stampTimestampTicks;
     bool hasDatasetId = false;
     std::uint64_t datasetId = 0;
-    /** @brief Gocator dataset callback delivery sequence; advances across skipped datasets. */
-    std::optional<std::uint64_t> controllerDeliverySequence;
 };
 
 class GocatorDataSetGraphicsFrameAdapter final
@@ -125,7 +123,6 @@ public:
      */
     [[nodiscard]] Conversion fillFrame(const GoPxLSdk::GoDataSet& dataSet,
                                        GraphicsFrameBuilder& builder,
-                                       std::optional<std::uint64_t> deliverySequence = std::nullopt,
                                        GocatorFrameAnomalies* anomalies = nullptr,
                                        GocatorFrameCaptureFacts* facts = nullptr) const;
 };

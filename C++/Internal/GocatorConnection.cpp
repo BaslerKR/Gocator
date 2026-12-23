@@ -118,9 +118,7 @@ const GocatorConnectionConfig& GocatorConnection::config() const noexcept
 
 void GocatorConnection::connect()
 {
-    // GoSystem::Connect() has no timeout: against an address that does not answer it waits
-    // on TCP retransmission for about two minutes, past every caller deadline. Bound the
-    // silent-address case with one short probe connection first (see the header note).
+    // Bound the unanswered case first; vendor Connect() has no timeout (see the header).
     ensureControlPortReachable(config_.address, config_.controlPort);
     system().Connect();
 }

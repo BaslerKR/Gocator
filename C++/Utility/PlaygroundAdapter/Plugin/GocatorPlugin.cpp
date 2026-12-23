@@ -117,7 +117,6 @@ protected:
     void start(CaptureMode) override
     {
         if (!m_sensor) throw DeviceError("The Gocator is not open.", DeviceErrorKind::Unavailable);
-        m_sequence.store(0, std::memory_order_release);
         m_grabCallbackId = m_sensor->registerGrabCallback(
             [this](const GoPxLSdk::GoDataSet& dataSet, std::size_t) { onDataSet(dataSet); });
         bool started = false;
@@ -420,11 +419,10 @@ private:
     void onDataSet(const GoPxLSdk::GoDataSet& dataSet)
     {
         if (!m_accepting.load(std::memory_order_acquire)) return;
-        const std::uint64_t sequence = m_sequence.fetch_add(1, std::memory_order_relaxed);
         try {
             auto builder = frameBuilder();
             GocatorFrameAnomalies anomalies;
-            const auto conversion = m_adapter.fillFrame(dataSet, builder, sequence, &anomalies);
+            const auto conversion = m_adapter.fillFrame(dataSet, builder, &anomalies);
             for (const std::string& text : gocator_warnings::anomalyWarnings(anomalies))
                 log(LogLevel::Warning, text);
             if (!conversion.hasParts) {
@@ -443,7 +441,6 @@ private:
     std::string m_targetId;
     GocatorDataSetGraphicsFrameAdapter m_adapter;
     std::atomic<bool> m_accepting{false};
-    std::atomic<std::uint64_t> m_sequence{0};
     std::atomic<std::uint32_t> m_refreshPending{0};
     bool m_grabbing = false;
     Gocator::CallbackId m_grabCallbackId = 0;

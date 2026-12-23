@@ -202,12 +202,11 @@ struct TestConversion {
 
 [[nodiscard]] TestConversion convertAll(const GocatorDataSetGraphicsFrameAdapter& adapter,
                                         const GoPxLSdk::GoDataSet& dataSet,
-                                        GraphicsFrameContextSource& source,
-                                        const std::optional<std::uint64_t> sequence = std::nullopt)
+                                        GraphicsFrameContextSource& source)
 {
     TestConversion result;
     GraphicsFrameBuilder builder(source);
-    const auto conversion = adapter.fillFrame(dataSet, builder, sequence, &result.anomalies, &result.facts);
+    const auto conversion = adapter.fillFrame(dataSet, builder, &result.anomalies, &result.facts);
     if (!conversion.hasParts) return result;
     auto published = builder.publish();
     if (!published) {
@@ -230,11 +229,10 @@ struct TestConversion {
     const GocatorDataSetGraphicsFrameAdapter& adapter, const GoPxLSdk::GoDataSet& dataSet,
     GraphicsFrameContextSource& source, GocatorRangeRejection& rejection,
     GocatorImageRejection* imageRejection = nullptr,
-    const std::optional<std::uint64_t> sequence = std::nullopt,
     GraphicsFrameError* storageError = nullptr, GocatorFrameAnomalies* anomalies = nullptr,
     GocatorFrameCaptureFacts* facts = nullptr)
 {
-    auto result = convertAll(adapter, dataSet, source, sequence);
+    auto result = convertAll(adapter, dataSet, source);
     rejection = result.anomalies.rangeCount != 0U ? result.anomalies.ranges[0] : GocatorRangeRejection{};
     if (result.anomalies.rangeCount != 0U) rejection.partCount = result.anomalies.ranges[0].partCount;
     if (imageRejection)
@@ -574,9 +572,9 @@ void expectCalibratedSurface(const GraphicsFrame& converted, const bool withImag
     assert(range.intensityField.bitsPerSample == 16U);
     assert(range.rangeBits == 0U);
     assert(range.frameId == "42");
-    assert(converted.metadata().sourceName == "LMI Gocator");
+    assert(converted.metadata().sourceName.empty()); // the SDK fills it at delivery
     assert(converted.metadata().frameId == "42");
-    assert(converted.metadata().frameIndex == 42U);
+    assert(converted.metadata().frameIndex == 0U); // unset: the SDK fills it at delivery
 }
 
 } // namespace
@@ -709,7 +707,7 @@ int main()
         GocatorImageRejection evidence;
         GocatorFrameAnomalies anomalies;
         const auto converted = convertFrameWithRejection(adapter,
-            dataSet, localSource, rejection, &evidence, std::nullopt, nullptr, &anomalies);
+            dataSet, localSource, rejection, &evidence, nullptr, &anomalies);
         assert(converted && converted->images().size() == 1U);
         assert(converted->images().front().payload.pixelFormat == GraphicsImagePixelFormat::Mono8);
         assert(converted->images().front().payload.data()[0] == 255U);
@@ -881,7 +879,7 @@ int main()
         GocatorImageRejection imageRejection;
         GraphicsFrameError storageError = GraphicsFrameError::None;
         assert(!convertFrameWithRejection(adapter,
-            dataSet, refusing, rejection, &imageRejection, std::nullopt, &storageError).has_value());
+            dataSet, refusing, rejection, &imageRejection, &storageError).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
         assert(storageError == err);
         assert(imageRejection.reason == GraphicsImageFailure::StorageRefused);
@@ -904,7 +902,7 @@ int main()
         dataSet.Add(image);
         GraphicsFrameError storageError = GraphicsFrameError::None;
         assert(!convertFrameWithRejection(adapter,
-            dataSet, refusing, rejection, nullptr, std::nullopt, &storageError).has_value());
+            dataSet, refusing, rejection, nullptr, &storageError).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
         assert(storageError == GraphicsFrameError::ClassRefused);
         assert(rejection.reason == Rejection::StorageRefused);
@@ -1175,7 +1173,7 @@ int main()
         assert(frame.intensityBits == 8U);
         assert(frame.intensityField.bitsPerSample == 8U);
         assert(frame.frameId == "9");
-        assert(converted->metadata().frameIndex == 9U);
+        assert(converted->metadata().frameIndex == 0U); // unset: the SDK fills it at delivery
         assert(storage.calls == 1U && storage.usedBytes == storage.requestedBytes);
     }
 
@@ -1191,7 +1189,7 @@ int main()
         dataSet.Add(surface);
         GraphicsFrameError storageError = GraphicsFrameError::None;
         assert(!convertFrameWithRejection(adapter,
-            dataSet, refusing, rejection, nullptr, std::nullopt, &storageError).has_value());
+            dataSet, refusing, rejection, nullptr, &storageError).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
         assert(storageError == GraphicsFrameError::NoReadyCredit);
         assert(rejection.reason == Rejection::StorageRefused);
@@ -1358,7 +1356,7 @@ int main()
         dataSet.Add(surface);
         GraphicsFrameError storageError = GraphicsFrameError::None;
         assert(!convertFrameWithRejection(adapter,
-            dataSet, shortBudget, rejection, nullptr, std::nullopt, &storageError).has_value());
+            dataSet, shortBudget, rejection, nullptr, &storageError).has_value());
         assert(shortBudget.calls == 1U && shortBudget.reserveCalls == 1U);
         assert(storageError == GraphicsFrameError::Capacity);
         assert(rejection.reason == Rejection::StorageRefused);
@@ -1396,7 +1394,7 @@ int main()
         GocatorImageRejection evidence;
         GocatorFrameAnomalies anomalies;
         const auto frame = convertFrameWithRejection(adapter,
-            dataSet, storage, rejection, &evidence, std::nullopt, nullptr, &anomalies);
+            dataSet, storage, rejection, &evidence, nullptr, &anomalies);
         assert(frame && frame->images().size() == 1U);
         const auto& fitted = frame->images().front().payload;
         assert(fitted.width == 2 && fitted.height == 3 && fitted.stride == 2 && fitted.pixels.size() == 6U);
@@ -1421,7 +1419,7 @@ int main()
         dataSet.Add(profile);
         GocatorFrameAnomalies anomalies;
         const auto frame = convertFrameWithRejection(adapter,
-            dataSet, storage, rejection, nullptr, std::nullopt, nullptr, &anomalies);
+            dataSet, storage, rejection, nullptr, nullptr, &anomalies);
         assert(frame && frame->ranges().size() == 1U);
         const RangeFrame& fitted = frame->ranges().front().payload;
         assert(fitted.width == 4 && fitted.height == 1);
@@ -1442,7 +1440,7 @@ int main()
         dataSet.Add(surface);
         GocatorFrameAnomalies anomalies;
         const auto frame = convertFrameWithRejection(adapter,
-            dataSet, storage, rejection, nullptr, std::nullopt, nullptr, &anomalies);
+            dataSet, storage, rejection, nullptr, nullptr, &anomalies);
         assert(frame && frame->ranges().size() == 1U);
         assert(frame->ranges().front().payload.width == 2 && frame->ranges().front().payload.height == 1);
         expectArray(frame->ranges().front().payload.zValues, {7.0F, 8.0F}, "array-sized surface Z");
@@ -1458,7 +1456,7 @@ int main()
         dataSet.Add(surface);
         GocatorFrameAnomalies anomalies;
         const auto frame = convertFrameWithRejection(adapter,
-            dataSet, storage, rejection, nullptr, std::nullopt, nullptr, &anomalies);
+            dataSet, storage, rejection, nullptr, nullptr, &anomalies);
         assert(frame && frame->ranges().empty() && frame->images().size() == 1U);
         const auto& raw = frame->images().front().payload;
         assert(raw.pixelFormat == GraphicsImagePixelFormat::Mono8);
@@ -1486,7 +1484,7 @@ int main()
         GocatorImageRejection imageEvidence;
         GocatorFrameAnomalies anomalies;
         const auto frame = convertFrameWithRejection(adapter,
-            dataSet, storage, rejection, &imageEvidence, std::nullopt, nullptr, &anomalies);
+            dataSet, storage, rejection, &imageEvidence, nullptr, &anomalies);
         assert(frame && frame->images().size() == 1U && frame->ranges().size() == 1U);
         assert(frame->images().front().payload.data()[0] == 9U);
         assert(anomalies.imageCount == 2U);
@@ -1512,7 +1510,7 @@ int main()
         }
         GocatorFrameAnomalies anomalies;
         const auto frame = convertFrameWithRejection(adapter,
-            dataSet, storage, rejection, nullptr, std::nullopt, nullptr, &anomalies);
+            dataSet, storage, rejection, nullptr, nullptr, &anomalies);
         assert(frame && frame->images().size() == 8U);
         assert(frame->images().front().descriptor.id == "image");
         std::string lastId;
@@ -1543,14 +1541,12 @@ int main()
         facts.hasDatasetId = true;
         facts.stampFrameIndex = 999;
         facts.stampTimestampTicks = 999;
-        facts.controllerDeliverySequence = 999;
         const auto convertedStamped = convertFrameWithRejection(adapter,
-            stamped, localSource, rejection, nullptr, 5U, nullptr, nullptr, &facts);
+            stamped, localSource, rejection, nullptr, nullptr, nullptr, &facts);
         assert(convertedStamped.has_value());
         assert(facts.stampFrameIndex && *facts.stampFrameIndex == 42U);
         assert(facts.stampTimestampTicks && *facts.stampTimestampTicks == 987654321U);
         assert(facts.hasDatasetId && facts.datasetId == 9U);
-        assert(facts.controllerDeliverySequence && *facts.controllerDeliverySequence == 5U);
 
         GoPxLSdk::GoDataSet unstamped;
         auto unstampedImage = std::make_shared<GoPxLSdk::GoGdpImage>();
@@ -1559,11 +1555,10 @@ int main()
         GoGdpMsgTests::setDataSetId(*unstampedImage, 11U);
         unstamped.Add(unstampedImage);
         const auto convertedUnstamped = convertFrameWithRejection(adapter,
-            unstamped, localSource, rejection, nullptr, 0U, nullptr, nullptr, &facts);
+            unstamped, localSource, rejection, nullptr, nullptr, nullptr, &facts);
         assert(convertedUnstamped.has_value());
         assert(!facts.stampFrameIndex && !facts.stampTimestampTicks);
         assert(facts.hasDatasetId && facts.datasetId == 11U);
-        assert(facts.controllerDeliverySequence && *facts.controllerDeliverySequence == 0U);
         assert(convertedUnstamped->metadata().frameId == "11");
 
         GoPxLSdk::GoDataSet zeroStamped;
@@ -1573,21 +1568,20 @@ int main()
             std::vector<k8u>{9});
         zeroStamped.Add(zeroImage);
         const auto convertedZero = convertFrameWithRejection(adapter,
-            zeroStamped, localSource, rejection, nullptr, std::nullopt, nullptr, nullptr, &facts);
+            zeroStamped, localSource, rejection, nullptr, nullptr, nullptr, &facts);
         assert(convertedZero.has_value());
         assert(facts.stampFrameIndex && *facts.stampFrameIndex == 0U);
         assert(facts.stampTimestampTicks && *facts.stampTimestampTicks == 0U);
         assert(facts.hasDatasetId && facts.datasetId == 0U);
-        assert(!facts.controllerDeliverySequence);
 
         // A failed conversion clears any stale facts rather than exposing the previous dataset.
         facts.datasetId = 123;
         facts.hasDatasetId = true;
         facts.stampFrameIndex = 123;
         assert(!convertFrameWithRejection(adapter,
-            empty, localSource, rejection, nullptr, 4U, nullptr, nullptr, &facts).has_value());
+            empty, localSource, rejection, nullptr, nullptr, nullptr, &facts).has_value());
         assert(!facts.stampFrameIndex && !facts.stampTimestampTicks);
-        assert(!facts.hasDatasetId && !facts.controllerDeliverySequence);
+        assert(!facts.hasDatasetId);
     }
 
     return 0;

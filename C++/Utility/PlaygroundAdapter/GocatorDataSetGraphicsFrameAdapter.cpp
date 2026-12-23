@@ -1034,8 +1034,7 @@ struct PartName
 
 GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapter::fillFrame(
     const GoPxLSdk::GoDataSet& dataSet, GraphicsFrameBuilder& builder,
-    const std::optional<std::uint64_t> deliverySequence, GocatorFrameAnomalies* anomalies,
-    GocatorFrameCaptureFacts* facts) const
+    GocatorFrameAnomalies* anomalies, GocatorFrameCaptureFacts* facts) const
 {
     if (anomalies) *anomalies = {};
     if (facts) *facts = {};
@@ -1284,15 +1283,12 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
 
     const GoPxLSdk::GoGdpMsg& primaryMsg =
         firstRangePart() ? *firstRangePart()->message : *firstImagePart()->message;
+    // sourceName and frameIndex stay unset: the SDK fills both for every plugin
+    // (a number per source and the device name) when the frame is delivered.
     GraphicsFrameMetadata& metadata = builder.metadata();
-    metadata.sourceName = "LMI Gocator";
     metadata.frameId = frameId(primaryMsg, stamp);
-    metadata.frameIndex = deliverySequence.value_or(stamp.valid ? stamp.frameIndex : primaryMsg.DataSetId());
     metadata.attributes.setInteger("gocator.datasetId",
                                    static_cast<std::int64_t>(primaryMsg.DataSetId()));
-    if (deliverySequence)
-        metadata.attributes.setInteger("gocator.deliverySequence",
-                                       static_cast<std::int64_t>(*deliverySequence));
 
     if (!conversion.storageFailed) {
         if (anomalies) {
@@ -1312,7 +1308,6 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
             }
             facts->hasDatasetId = true;
             facts->datasetId = primaryMsg.DataSetId();
-            if (deliverySequence) facts->controllerDeliverySequence = *deliverySequence;
         }
     }
     return conversion;

@@ -346,8 +346,9 @@ void GocatorConnectionStateTests::silentControlPortFailsWithinLimit()
 {
     // 192.0.2.1 is TEST-NET-1 (documentation range, RFC 5737): nothing answers there in a
     // conforming network. Some sandboxes answer with an immediate ICMP error instead of
-    // silence; either way the probe must finish far below the old ~120 s Connect() wait
-    // and name the target. The 15 s bound leaves headroom for slow container networks.
+    // silence; either way the probe must finish on its own 5 s bound (the vendor Connect()
+    // behind it has no timeout parameter) and name the target. The 15 s bound leaves
+    // headroom for slow container networks.
     const auto start = std::chrono::steady_clock::now();
     try {
         gocator::ensureControlPortReachable("192.0.2.1", gocator::kDefaultControlPort);
@@ -408,8 +409,8 @@ void GocatorConnectionStateTests::invalidAddressFailsImmediately()
 
 void GocatorConnectionStateTests::connectToSilentAddressDoesNotHang()
 {
-    // Through the production path: connect() must fail in the probe, long before the
-    // unbounded vendor Connect() that used to wait about two minutes here.
+    // Through the production path: connect() must fail in the probe, because the vendor
+    // Connect() behind it has no timeout parameter for the caller to bound.
     gocator::GocatorConnectionConfig silent;
     silent.address = "192.0.2.1";
     const auto start = std::chrono::steady_clock::now();
