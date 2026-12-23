@@ -17,6 +17,17 @@ class GoSystem;
 namespace gocator
 {
 
+/**
+ * @brief Tests that a TCP connection to @p address:@p port is accepted within 5 seconds.
+ *
+ * `GoSystem::Connect()` has no timeout of its own: against an address that does not answer
+ * it blocks on TCP retransmission for about two minutes, past every caller deadline. This
+ * probe (one short-lived kApi TCP connection, always destroyed) fails first with one clear
+ * message naming address and port. Throws std::invalid_argument for an invalid address
+ * text and std::runtime_error when nothing accepts the connection in time.
+ */
+void ensureControlPortReachable(const std::string& address, std::uint16_t port);
+
 enum class GocatorStartResult {
     Started, AlreadyRunning, Refused, StateUnknown, StartUncertain, PriorStopUncertain
 };

@@ -7,6 +7,7 @@
 #include <GoPxLSdk/GoChannelError.h>
 #include <GoPxLSdk/GoSystem.h>
 #include <kApi/Io/kNetwork.h>
+#include <kApi/Io/kTcpClient.h>
 
 #include "Internal/GocatorSdkRuntime.h"
 
@@ -27,6 +28,60 @@ private:
     GoPxLSdk::GoSystem& _system;
 };
 
+}
+
+namespace
+{
+
+/** Destroys the probe client on every path, including failures. */
+class TcpProbeClient
+{
+public:
+    explicit TcpProbeClient(const std::string& address, const std::uint16_t port) : address_(address), port_(port)
+    {
+        const kStatus status = kTcpClient_Construct(&client_, kIP_VERSION_4, kNULL);
+        if (status != kOK || client_ == kNULL)
+            throw std::runtime_error("No Gocator answered at " + target() + ": TCP probe could not be created.");
+    }
+
+    [[nodiscard]] kTcpClient get() const noexcept { return client_; }
+    [[nodiscard]] std::string target() const { return address_ + ":" + std::to_string(port_); }
+
+    ~TcpProbeClient()
+    {
+        if (client_ != kNULL) kDestroyRef(&client_);
+    }
+
+    TcpProbeClient(const TcpProbeClient&) = delete;
+    TcpProbeClient& operator=(const TcpProbeClient&) = delete;
+
+private:
+    kTcpClient client_ = kNULL;
+    std::string address_;
+    std::uint16_t port_ = 0;
+};
+
+constexpr k64u kControlPortProbeTimeoutUs = 5'000'000; // 5 seconds, the kApi unit is microseconds
+
+} // namespace
+
+void ensureControlPortReachable(const std::string& address, const std::uint16_t port)
+{
+    GocatorSdkRuntime::ensureInitialized();
+
+    kIpAddress parsed = {};
+    const kStatus parseStatus = kIpAddress_Parse(&parsed, address.c_str());
+    if (parseStatus != kOK)
+        throw std::invalid_argument("Invalid Gocator IP address: " + address);
+
+    TcpProbeClient probe(address, port);
+    const kStatus status = kTcpClient_Connect(probe.get(), parsed, port, kControlPortProbeTimeoutUs);
+    if (status == kOK) return;
+    if (status == kERROR_TIMEOUT)
+        throw std::runtime_error("No Gocator answered at " + probe.target() + " within 5 seconds.");
+    // kApi has no distinct refused code, so other failures share the same naming minus the wait.
+    throw std::runtime_error("No Gocator answered at " + probe.target()
+        + " (connection failed, kStatus " + std::to_string(status) + ").");
 }
 
 GocatorConnection::GocatorConnection(GocatorConnectionConfig config)
@@ -63,6 +118,10 @@ const GocatorConnectionConfig& GocatorConnection::config() const noexcept
 
 void GocatorConnection::connect()
 {
+    // GoSystem::Connect() has no timeout: against an address that does not answer it waits
+    // on TCP retransmission for about two minutes, past every caller deadline. Bound the
+    // silent-address case with one short probe connection first (see the header note).
+    ensureControlPortReachable(config_.address, config_.controlPort);
     system().Connect();
 }
 

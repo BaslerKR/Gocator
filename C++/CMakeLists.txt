@@ -152,7 +152,7 @@ target_link_libraries(gocator_core
 )
 
 if(GOCATOR_BUILD_TESTS)
-    find_package(Qt6 REQUIRED COMPONENTS Test)
+    find_package(Qt6 REQUIRED COMPONENTS Test Network)
     enable_testing()
     add_executable(GocatorOutputPreparationTests tests/GocatorOutputPreparationTests.cpp)
     set_target_properties(GocatorOutputPreparationTests PROPERTIES AUTOMOC ON)
@@ -179,7 +179,7 @@ if(GOCATOR_BUILD_TESTS)
 
     add_executable(GocatorConnectionStateTests tests/GocatorConnectionStateTests.cpp)
     set_target_properties(GocatorConnectionStateTests PROPERTIES AUTOMOC ON)
-    target_link_libraries(GocatorConnectionStateTests PRIVATE gocator_core Qt6::Test)
+    target_link_libraries(GocatorConnectionStateTests PRIVATE gocator_core Qt6::Test Qt6::Network)
     if(WIN32)
         add_test(NAME GocatorConnectionStateTests COMMAND ${CMAKE_COMMAND} -E env
             "PATH=${GOPXL_SDK_DIR}/lib/${gopxl_platform_dir};$<TARGET_FILE_DIR:Qt6::Core>;$ENV{PATH}"

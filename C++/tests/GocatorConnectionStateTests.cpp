@@ -6,6 +6,7 @@
 #include "Gocator.h"
 #include <GoPxLSdk/GoDataSet.h>
 #include <QProcess>
+#include <QTcpServer>
 #include <QtTest/QtTest>
 #include <chrono>
 #include <cstdio>
@@ -77,6 +78,11 @@ private slots:
     void attachedReplayIsNeverStopped();
     void receiveCallbackControlReturns_data();
     void receiveCallbackControlReturns();
+    void silentControlPortFailsWithinLimit();
+    void refusedLocalPortFailsFast();
+    void listeningLocalPortPasses();
+    void invalidAddressFailsImmediately();
+    void connectToSilentAddressDoesNotHang();
 };
 
 void GocatorConnectionStateTests::confirmedStartAndAlreadyRunning()
@@ -333,6 +339,90 @@ void GocatorConnectionStateTests::receiveCallbackControlReturns()
     QVERIFY2(output.contains(left), output.constData());
     if (action == QStringLiteral("close-default"))
         QCOMPARE(output.count("Gocator::close() cannot be called from its grab callback."), qsizetype{1});
+}
+
+
+void GocatorConnectionStateTests::silentControlPortFailsWithinLimit()
+{
+    // 192.0.2.1 is TEST-NET-1 (documentation range, RFC 5737): nothing answers there in a
+    // conforming network. Some sandboxes answer with an immediate ICMP error instead of
+    // silence; either way the probe must finish far below the old ~120 s Connect() wait
+    // and name the target. The 15 s bound leaves headroom for slow container networks.
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        gocator::ensureControlPortReachable("192.0.2.1", gocator::kDefaultControlPort);
+        QFAIL("a silent address must not pass the probe");
+    } catch (const std::runtime_error& e) {
+        const std::string message = e.what();
+        QVERIFY(message.find("192.0.2.1:3600") != std::string::npos);
+        QVERIFY(message.find("No Gocator answered at") == 0);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - start).count();
+    QVERIFY(elapsed < 15);
+}
+
+void GocatorConnectionStateTests::refusedLocalPortFailsFast()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const auto port = server.serverPort();
+    server.close();
+
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        gocator::ensureControlPortReachable("127.0.0.1", static_cast<std::uint16_t>(port));
+        QFAIL("a refused port must not pass the probe");
+    } catch (const std::runtime_error& e) {
+        QVERIFY(std::string(e.what()).find("127.0.0.1:" + std::to_string(port)) != std::string::npos);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - start).count();
+    QVERIFY(elapsed < 5);
+}
+
+void GocatorConnectionStateTests::listeningLocalPortPasses()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const auto start = std::chrono::steady_clock::now();
+    gocator::ensureControlPortReachable("127.0.0.1", static_cast<std::uint16_t>(server.serverPort()));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - start).count();
+    QVERIFY(elapsed < 5);
+}
+
+void GocatorConnectionStateTests::invalidAddressFailsImmediately()
+{
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        gocator::ensureControlPortReachable("not-an-ip", gocator::kDefaultControlPort);
+        QFAIL("invalid address text must fail");
+    } catch (const std::invalid_argument& e) {
+        QCOMPARE(std::string(e.what()), std::string("Invalid Gocator IP address: not-an-ip"));
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - start).count();
+    QVERIFY(elapsed < 5);
+}
+
+void GocatorConnectionStateTests::connectToSilentAddressDoesNotHang()
+{
+    // Through the production path: connect() must fail in the probe, long before the
+    // unbounded vendor Connect() that used to wait about two minutes here.
+    gocator::GocatorConnectionConfig silent;
+    silent.address = "192.0.2.1";
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        gocator::GocatorConnection connection(silent);
+        connection.connect();
+        QFAIL("connect to a silent address must fail");
+    } catch (const std::runtime_error& e) {
+        QVERIFY(std::string(e.what()).find("192.0.2.1:3600") != std::string::npos);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - start).count();
+    QVERIFY(elapsed < 15);
 }
 
 QTEST_GUILESS_MAIN(GocatorConnectionStateTests)
