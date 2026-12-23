@@ -3,15 +3,16 @@
 /**
  * @file GocatorDataSetGraphicsFrameAdapter.h
  * @brief LMI Gocator GDP dataset adapter for neutral GraphicsFrame data.
+ *
+ * One dataset becomes one frame: up to eight images and eight ranges, each fitted into a
+ * valid layout as origin/main converted them. Bad parts are reported as anomalies, never
+ * dropped for a validation reason; only a part without any bytes is absent. Samples are
+ * written into the caller's builder exactly once.
  */
 
-#include "engine/GraphicsFrame.h"
-#include "engine/GraphicsFrameContext.h"
-#include "engine/GraphicsImageWriter.h"
-#include "Gocator.h"
+#include <GraphicsEngine/GraphicsFrame.h>
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -62,7 +63,7 @@ struct GocatorImageRejection {
  * Bounded, allocation-free anomaly observations for one dataset.
  *
  * The first `capacity` observations of each side are kept in order; later ones only increment a
- * per-reason counter so the stream can still report every anomaly without allocating.
+ * per-reason counter so the caller can still report every anomaly without allocating.
  */
 struct GocatorFrameAnomalies {
     static constexpr std::size_t capacity = 8;
@@ -110,33 +111,21 @@ public:
     GocatorDataSetGraphicsFrameAdapter() = default;
     ~GocatorDataSetGraphicsFrameAdapter() = default;
 
-    [[nodiscard]] std::optional<GraphicsFrame> convertFrame(
-        const GoPxLSdk::GoDataSet& dataSet,
-        const GraphicsFrameRequest& request,
-        GraphicsFrameContextSource& contextSource) const;
+    struct Conversion {
+        /** At least one part was added to the builder; publish() decides whether storage held. */
+        bool hasParts = false;
+        /** The builder refused the samples (no memory); publish() returns the error. */
+        bool storageFailed = false;
+    };
 
-    [[nodiscard]] std::optional<GraphicsFrame> convertFrameWithRejection(
-        const GoPxLSdk::GoDataSet& dataSet,
-        const GraphicsFrameRequest& request,
-        GraphicsFrameContextSource& contextSource,
-        GocatorRangeRejection& rejection,
-        GocatorImageRejection* imageRejection = nullptr,
-        std::optional<std::uint64_t> controllerSequence = std::nullopt,
-        GraphicsFrameError* storageError = nullptr,
-        const std::atomic<bool>* cancelled = nullptr,
-        GocatorFrameAnomalies* anomalies = nullptr,
-        GocatorFrameCaptureFacts* captureFacts = nullptr) const;
-
-private:
-    [[nodiscard]] std::optional<GraphicsFrame> convertGraphicsFrame(
-        const GoPxLSdk::GoDataSet& dataSet,
-        const GraphicsFrameRequest& request,
-        GraphicsFrameContextSource& contextSource,
-        GocatorRangeRejection* rejection = nullptr,
-        GocatorImageRejection* imageRejection = nullptr,
-        std::optional<std::uint64_t> controllerSequence = std::nullopt,
-        GraphicsFrameError* storageError = nullptr,
-        const std::atomic<bool>* cancelled = nullptr,
-        GocatorFrameAnomalies* anomalies = nullptr,
-        GocatorFrameCaptureFacts* captureFacts = nullptr) const;
+    /**
+     * Fits every image and range part of @p dataSet into @p builder and writes the samples.
+     * Anomalies and capture facts are cleared first, then filled from this dataset. The caller
+     * publishes the builder and delivers the result, also when it is an error.
+     */
+    [[nodiscard]] Conversion fillFrame(const GoPxLSdk::GoDataSet& dataSet,
+                                       GraphicsFrameBuilder& builder,
+                                       std::optional<std::uint64_t> deliverySequence = std::nullopt,
+                                       GocatorFrameAnomalies* anomalies = nullptr,
+                                       GocatorFrameCaptureFacts* facts = nullptr) const;
 };
