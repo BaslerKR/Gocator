@@ -3,6 +3,7 @@
 #include <GoPxLSdk/GoDataSet.h>
 #include <GoPxLSdk/GoGdpClient.h>
 #include <GoPxLSdk/GoJson.h>
+#include <GoPxLSdk/GoRestClient.h>
 #include <GoPxLSdk/GoSystem.h>
 
 #include <atomic>
@@ -157,13 +158,141 @@ struct Gocator::Impl
     mutable std::mutex snapshotMutex;
     Gocator::ConnectionSnapshot snapshot;
 
+    /** Engine id detected once per connection; the sensor does not change it while connected. */
+    mutable bool engineIdCached = false;
+    mutable std::optional<std::string> cachedEngineId;
+
     std::string getScannerPath() const
     {
         if (!resources) return "";
-        const auto detected = gocator::detectEngineId(
-            [&](const std::string& path) { return resources->read(path); });
-        const std::string engineId = detected.engineId.value_or("LMIConfocalLineProfiler");
+        if (!engineIdCached) {
+            const auto detected = gocator::detectEngineId(
+                [&](const std::string& path) { return resources->read(path); });
+            // A failed detection stays uncached so a later call can retry; a successful
+            // detection (including "no engine", as on a replay instance) is stable.
+            if (!detected.failed) {
+                cachedEngineId = detected.engineId;
+                engineIdCached = true;
+            }
+        }
+        const std::string engineId = cachedEngineId.value_or("LMIConfocalLineProfiler");
         return "/scan/engines/" + engineId + "/scanners/scanner-0";
+    }
+
+    void resetEngineCache()
+    {
+        engineIdCached = false;
+        cachedEngineId.reset();
+    }
+
+    mutable std::mutex subscriptionMutex;
+    std::function<void(ParameterTarget)> resourceChangeCallback;
+    std::function<void()> disconnectCallback;
+    std::atomic<bool> acceptingNotifications{false};
+    std::shared_ptr<GoPxLSdk::GoResource> subscribedScanner;
+    std::shared_ptr<GoPxLSdk::GoResource> subscribedSensor;
+    std::size_t scannerListenerId = 0;
+    std::size_t sensorListenerId = 0;
+
+    void notifyResourceChanged(ParameterTarget target)
+    {
+        std::function<void(ParameterTarget)> callback;
+        {
+            std::lock_guard<std::mutex> lock(subscriptionMutex);
+            if (!acceptingNotifications.load(std::memory_order_acquire)) return;
+            callback = resourceChangeCallback;
+        }
+        if (callback) callback(target);
+    }
+
+    void notifyDisconnected()
+    {
+        std::function<void()> callback;
+        {
+            std::lock_guard<std::mutex> lock(subscriptionMutex);
+            if (!acceptingNotifications.load(std::memory_order_acquire)) return;
+            callback = disconnectCallback;
+        }
+        if (callback) callback();
+    }
+
+    bool subscribeToParameterChanges(std::function<void(ParameterTarget)> onChange,
+        std::function<void()> onDisconnect, std::string* error)
+    {
+        if (error) error->clear();
+        std::lock_guard<std::recursive_mutex> lock(controlMutex);
+        if (!isOpened.load() || !resources || !connection) {
+            if (error) *error = "Gocator is not connected.";
+            return false;
+        }
+        unsubscribeFromParameterChanges();
+        {
+            std::lock_guard<std::mutex> subLock(subscriptionMutex);
+            resourceChangeCallback = std::move(onChange);
+            disconnectCallback = std::move(onDisconnect);
+            acceptingNotifications.store(true, std::memory_order_release);
+        }
+        try {
+            auto& system = connection->system();
+            auto& client = system.Client();
+            const std::string scannerPath = getScannerPath();
+            const std::string sensorPath = getSensorPath();
+            subscribedScanner = system.Resource(scannerPath);
+            subscribedScanner->Subscribe();
+            scannerListenerId = client.AddNotificationListener(scannerPath,
+                [this](const std::shared_ptr<GoPxLSdk::GoNotificationResponse>&) {
+                    notifyResourceChanged(ParameterTarget::Scanner);
+                });
+            subscribedSensor = system.Resource(sensorPath);
+            subscribedSensor->Subscribe();
+            sensorListenerId = client.AddNotificationListener(sensorPath,
+                [this](const std::shared_ptr<GoPxLSdk::GoNotificationResponse>&) {
+                    notifyResourceChanged(ParameterTarget::Sensor);
+                });
+            system.SetDisconnectHandler([this] { notifyDisconnected(); });
+        } catch (const std::exception& e) {
+            if (error) *error = e.what();
+            syslog("Gocator parameter subscription failed: " + std::string(e.what()), true);
+            unsubscribeFromParameterChanges();
+            return false;
+        } catch (...) {
+            if (error) *error = "Gocator parameter subscription failed.";
+            syslog("Gocator parameter subscription failed with an unknown error.", true);
+            unsubscribeFromParameterChanges();
+            return false;
+        }
+        return true;
+    }
+
+    void unsubscribeFromParameterChanges()
+    {
+        std::lock_guard<std::recursive_mutex> lock(controlMutex);
+        {
+            std::lock_guard<std::mutex> subLock(subscriptionMutex);
+            acceptingNotifications.store(false, std::memory_order_release);
+            resourceChangeCallback = {};
+            disconnectCallback = {};
+        }
+        if (!connection) {
+            scannerListenerId = 0;
+            sensorListenerId = 0;
+            subscribedScanner.reset();
+            subscribedSensor.reset();
+            return;
+        }
+        auto& system = connection->system();
+        try { system.SetDisconnectHandler(nullptr); } catch (...) {}
+        auto& client = system.Client();
+        // Removal blocks until an in-flight notification callback completes; that callback
+        // only copies the (now cleared) subscription state, so it cannot deadlock with us.
+        try { if (scannerListenerId != 0) client.RemoveNotificationListener(scannerListenerId); } catch (...) {}
+        try { if (sensorListenerId != 0) client.RemoveNotificationListener(sensorListenerId); } catch (...) {}
+        scannerListenerId = 0;
+        sensorListenerId = 0;
+        try { if (subscribedScanner) subscribedScanner->Unsubscribe(); } catch (...) {}
+        try { if (subscribedSensor) subscribedSensor->Unsubscribe(); } catch (...) {}
+        subscribedScanner.reset();
+        subscribedSensor.reset();
     }
 
     std::string getSensorPath() const
@@ -280,6 +409,7 @@ struct Gocator::Impl
                 snapshot = {true, connectionGeneration, ipAddress, targetId};
             }
             isOpened.store(true);
+            resetEngineCache();
             Gocator::syslog("Gocator connected: address=" + ipAddress
                 + " gdpPort=" + std::to_string(connection->gdpPort()) + ".");
         }
@@ -307,6 +437,8 @@ struct Gocator::Impl
         }
 
         auto stopped = stopAcquisition();
+        unsubscribeFromParameterChanges();
+        resetEngineCache();
         resources.reset();
         connection.reset();
         {
@@ -1135,6 +1267,31 @@ Gocator::ParameterWriteResult Gocator::setParameterValue(const std::string& type
     const std::string& jsonValue)
 {
     return setParameterValue(parameterTargetFromString(type), path, jsonValue);
+}
+
+bool Gocator::subscribeToParameterChanges(ResourceChangeCallback onChange, DisconnectCallback onDisconnect,
+    std::string* error)
+{
+    return _impl->subscribeToParameterChanges(std::move(onChange), std::move(onDisconnect), error);
+}
+
+void Gocator::unsubscribeFromParameterChanges()
+{
+    _impl->unsubscribeFromParameterChanges();
+}
+
+void Gocator::invalidateParameterCache(ParameterTarget target)
+{
+    if (target == ParameterTarget::System) return;
+    std::lock_guard<std::recursive_mutex> lock(_impl->controlMutex);
+    if (!_impl->isOpened.load() || !_impl->resources) return;
+    try {
+        _impl->resources->invalidateCache(_impl->getParameterTargetPath(target));
+    } catch (const std::exception& e) {
+        syslog("Gocator parameter cache invalidation failed: " + std::string(e.what()), true);
+    } catch (...) {
+        syslog("Gocator parameter cache invalidation failed with an unknown error.", true);
+    }
 }
 
 void Gocator::syslog(const std::string& message, bool warning)

@@ -203,6 +203,27 @@ public:
     [[nodiscard]] ParameterWriteResult setParameterValue(const std::string& type, const std::string& path,
         const std::string& jsonValue);
 
+    /** @brief Notified on a vendor thread (under a vendor lock) when the sensor reports a Scanner or
+     *         Sensor resource change. The callback must be fast and must not call back into this
+     *         object; hand the work to the owning thread instead.
+     */
+    using ResourceChangeCallback = std::function<void(ParameterTarget)>;
+    /** @brief Notified on a vendor I/O thread when the connection drops. Same rules as above. */
+    using DisconnectCallback = std::function<void()>;
+
+    /**
+     * @brief Subscribes the managed Scanner and Sensor resources so later reads see remote changes,
+     *        and registers change/disconnect callbacks for them. Call while opened.
+     * @return False with @p error set when the subscription could not be established; the
+     *         connection stays usable, only change notifications are missing.
+     */
+    bool subscribeToParameterChanges(ResourceChangeCallback onChange, DisconnectCallback onDisconnect = {},
+        std::string* error = nullptr);
+    /** @brief Removes the subscriptions and callbacks. Safe to call repeatedly and while closed. */
+    void unsubscribeFromParameterChanges();
+    /** @brief Drops the cached schema and data of one resource so the next read re-fetches it. */
+    void invalidateParameterCache(ParameterTarget target);
+
     /** @brief Returns whether this call started receiving, even if a finite grab already ended. */
     bool grab(size_t frames = 0);
     /** @brief Stops synchronously. From this Gocator's grab callback, throws std::logic_error without changes. */

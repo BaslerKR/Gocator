@@ -41,4 +41,14 @@ void GocatorResourceClient::setJson(const std::string& path, const GoPxLSdk::GoJ
     connection_.system().Resource(path)->SetJson(patch);
 }
 
+std::shared_ptr<GoPxLSdk::GoResource> GocatorResourceClient::managedResource(const std::string& path)
+{
+    return connection_.system().Resource(path);
+}
+
+void GocatorResourceClient::invalidateCache(const std::string& path)
+{
+    managedResource(path)->InvalidateCache();
+}
+
 } // namespace gocator
