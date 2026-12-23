@@ -7,6 +7,7 @@
 
 #include <GoPxLSdk/GoJson.h>
 
+#include <algorithm>
 #include <chrono>
 #include <clocale>
 #include <condition_variable>
@@ -203,20 +204,21 @@ void GocatorPluginLogicTests::catalogDeduplicatesEndpoints()
     const auto entries = gocator_catalog::catalog(devices);
     QCOMPARE(entries.size(), std::size_t{3});
     QCOMPARE(entries[0].id, std::string("4021-111"));
-    const auto addressOf = [](const playground::DeviceInfo& entry) {
-        for (const auto& [key, value] : entry.details)
-            if (key == "Address") return value;
-        return std::string{};
-    };
-    QCOMPARE(addressOf(entries[0]), std::string("10.0.0.5"));
-    QCOMPARE(addressOf(entries[1]), std::string("10.0.0.6"));
-    QCOMPARE(addressOf(entries[2]), std::string("10.0.0.6:3602"));
-    QCOMPARE(entries[2].id, std::string("4021-222"));
+    QCOMPARE(gocator_catalog::connectTarget(entries[0]), std::string("10.0.0.5"));
+    QCOMPARE(gocator_catalog::connectTarget(entries[1]), std::string("10.0.0.6"));
+    QCOMPARE(gocator_catalog::connectTarget(entries[2]), std::string("10.0.0.6:3602"));
 
-    bool addressInDetails = false;
-    for (const auto& [key, value] : entries[0].details)
-        if (key == "Address" && value == "10.0.0.5") addressInDetails = true;
-    QVERIFY(addressInDetails);
+    // One sensor on two endpoints: each entry has its own id, in either search order.
+    QCOMPARE(entries[1].id, std::string("4021-222@10.0.0.6"));
+    QCOMPARE(entries[2].id, std::string("4021-222@10.0.0.6:3602"));
+    const auto reversed = gocator_catalog::catalog({devices.rbegin(), devices.rend()});
+    QCOMPARE(reversed.size(), std::size_t{3});
+    for (const auto& entry : reversed) {
+        const auto same = std::find_if(entries.begin(), entries.end(),
+            [&entry](const playground::DeviceInfo& other) { return other.id == entry.id; });
+        QVERIFY(same != entries.end());
+        QCOMPARE(gocator_catalog::connectTarget(entry), gocator_catalog::connectTarget(*same));
+    }
     QVERIFY(entries[0].name.find("4021") != std::string::npos);
 }
 

@@ -522,10 +522,7 @@ protected:
         const std::vector<Gocator::DeviceInfo> devices = m_discovery.discoverDevices(&error);
         m_devices = devices;
         if (!error.empty()) searchProblem(error);
-        auto result = gocator_catalog::catalog(devices);
-        for (const auto& entry : result)
-            remember(entry);
-        return result;
+        return gocator_catalog::catalog(devices);
     }
 
     std::optional<playground::DeviceInfo> findDevice(const std::string& address) override
@@ -545,36 +542,24 @@ protected:
         probe.close(false);
         if (connected.address.empty()) return std::nullopt;
         const auto entries = gocator_catalog::catalog({connected});
-        if (entries.empty()) return std::nullopt;
-        playground::DeviceInfo entry = entries.front();
-        for (const auto& [key, value] : entry.details)
-            if (key == "Address" && value != targetId) return std::nullopt;
-        remember(entry);
-        return entry;
+        if (entries.empty() || gocator_catalog::connectTarget(entries.front()) != targetId)
+            return std::nullopt;
+        return entries.front();
     }
 
     std::unique_ptr<playground::Device> createDevice(const playground::DeviceInfo& info) override
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        const auto target = m_targets.find(info.id);
-        if (target == m_targets.end())
-            throw DeviceError("The Gocator device \"" + info.id + "\" is unknown; search again.",
+        const std::string target = gocator_catalog::connectTarget(info);
+        if (target.empty())
+            throw DeviceError("The Gocator device \"" + info.id + "\" has no address; search again.",
                               DeviceErrorKind::NotFound);
-        return std::make_unique<GocatorDevice>(target->second);
+        return std::make_unique<GocatorDevice>(target);
     }
 
 private:
-    /** Remembers where a returned device id connects, for as long as this plugin object lives. */
-    void remember(const playground::DeviceInfo& info)
-    {
-        for (const auto& [key, value] : info.details)
-            if (key == "Address") m_targets[info.id] = value;
-    }
-
     Gocator m_discovery;
     std::vector<Gocator::DeviceInfo> m_devices;
-    std::map<std::string, std::string> m_targets;
-    mutable std::mutex m_mutex;
+    std::mutex m_mutex;
 };
 
 } // namespace

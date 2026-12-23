@@ -6,8 +6,9 @@
  *
  * Deduplication and identity follow the former controller: one entry per target endpoint,
  * duplicate endpoints merged, and a stable id from model and serial number (an address only
- * for virtual or serial-less sensors, which have no stable serial). The connect target
- * ("address" or "address:port") travels in the details under "Address".
+ * for virtual or serial-less sensors, which have no stable serial). When one sensor answers on
+ * several endpoints, their ids also contain the endpoint, because an id must name one entry.
+ * The connect target ("address" or "address:port") travels in the details under "Address".
  */
 
 #include <Playground/DevicePlugin.h>
@@ -75,11 +76,24 @@ inline playground::DeviceInfo catalogEntry(const Gocator::DeviceInfo& device)
     return info;
 }
 
+/** The endpoint that a catalog entry connects to; empty for an entry of another origin. */
+inline std::string connectTarget(const playground::DeviceInfo& info)
+{
+    for (const auto& [key, value] : info.details)
+        if (key == "Address") return value;
+    return {};
+}
+
 inline std::vector<playground::DeviceInfo> catalog(const std::vector<Gocator::DeviceInfo>& devices)
 {
     std::vector<playground::DeviceInfo> result;
-    for (const auto& device : normalizedDevices(devices))
+    std::map<std::string, int> uses;
+    for (const auto& device : normalizedDevices(devices)) {
         result.push_back(catalogEntry(device));
+        ++uses[result.back().id];
+    }
+    for (auto& entry : result)
+        if (uses[entry.id] > 1) entry.id += "@" + connectTarget(entry);
     return result;
 }
 
