@@ -71,6 +71,9 @@ public:
         std::string serial;
         bool isVirtual = false;
         std::uint16_t controlPort = gocator::kDefaultControlPort;
+        /// Discovery app id of the GoPxL instance that announced this device; empty for
+        /// manually opened targets and for infos read back from a connected sensor.
+        std::string appId;
     };
 
     /** @brief Copies the logical connection and its generation under one lock. */

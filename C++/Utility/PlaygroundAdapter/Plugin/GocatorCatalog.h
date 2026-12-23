@@ -6,7 +6,9 @@
  *
  * Deduplication and identity follow the former controller: one entry per target endpoint,
  * duplicate endpoints merged, and a stable id from model and serial number (an address only
- * for virtual or serial-less sensors, which have no stable serial). The connect target
+ * for virtual or serial-less sensors, which have no stable serial). Entries at one address
+ * merge across endpoints only when resolveEndpoint proves one physical sensor from identity
+ * (a shared real serial, or an appId that a sensor instance carries). The connect target
  * ("address" or "address:port") travels in the details under "Address".
  */
 
@@ -27,29 +29,12 @@ namespace gocator_catalog
 /** One device per target endpoint; later duplicates only fill in missing model/serial/virtual. */
 inline std::vector<Gocator::DeviceInfo> normalizedDevices(const std::vector<Gocator::DeviceInfo>& devices)
 {
-    // One sensor can announce itself on the legacy default port beside its GoPxL
-    // port. The default-port endpoint serves no resource data on such sensors
-    // (reads fail and no notifications arrive), so that pair is one device on the
-    // non-default endpoint. Any other combination stays separate endpoints.
-    std::map<std::string, std::uint16_t> pairedPort;
-    {
-        std::map<std::string, std::vector<std::uint16_t>> portsByAddress;
-        for (const auto& device : devices) {
-            if (device.controlPort == 0) continue;
-            auto& ports = portsByAddress[device.address];
-            if (std::find(ports.begin(), ports.end(), device.controlPort) == ports.end())
-                ports.push_back(device.controlPort);
-        }
-        for (const auto& [address, ports] : portsByAddress) {
-            if (ports.size() == 2
-                && (ports.front() == gocator::kDefaultControlPort
-                    || ports.back() == gocator::kDefaultControlPort)) {
-                pairedPort[address] = ports.front() == gocator::kDefaultControlPort
-                    ? ports.back() : ports.front();
-            }
-        }
-    }
-
+    // Entries at one address merge only when resolveEndpoint (the rule shared
+    // with controlPortForTarget) proves from identity that they are the same
+    // physical sensor; several GoPxL instances can share one address, so
+    // address and port alone never merge. Port-0 entries are identity carriers
+    // only (a remote sensor instance shows which local instance hosts it) and
+    // never become catalog entries themselves.
     const auto fillMissing = [](Gocator::DeviceInfo& existing, const Gocator::DeviceInfo& device) {
         if (existing.model.empty() && !device.model.empty()) existing.model = device.model;
         if ((existing.serial.empty() || existing.serial == "0")
@@ -57,30 +42,87 @@ inline std::vector<Gocator::DeviceInfo> normalizedDevices(const std::vector<Goca
             existing.serial = device.serial;
         if (existing.isVirtual && !device.isVirtual) existing.isVirtual = false;
     };
+    const auto realSerial = [](const Gocator::DeviceInfo& device) {
+        return !device.serial.empty() && device.serial != "0";
+    };
 
     std::vector<Gocator::DeviceInfo> uniqueDevices;
-    uniqueDevices.reserve(devices.size());
-    std::map<std::string, std::size_t> reported;
+    std::vector<std::string> addresses;
     for (const auto& device : devices) {
         if (device.controlPort == 0) continue;
-        const auto paired = pairedPort.find(device.address);
-        const std::string key = paired != pairedPort.end()
-            ? gocator::targetIdForEndpoint(device.address, paired->second)
-            : gocator::targetIdForDevice(device);
-        const auto [entry, inserted] = reported.emplace(key, uniqueDevices.size());
-        if (inserted) {
-            uniqueDevices.push_back(device);
-            continue;
+        if (std::find(addresses.begin(), addresses.end(), device.address) == addresses.end())
+            addresses.push_back(device.address);
+    }
+    for (const auto& address : addresses) {
+        std::vector<const Gocator::DeviceInfo*> group;
+        for (const auto& device : devices) {
+            if (device.address == address && device.controlPort != 0) group.push_back(&device);
         }
-        auto& existing = uniqueDevices[entry->second];
-        if (paired == pairedPort.end()) {
-            fillMissing(existing, device);
-            continue;
+        // Duplicate announcements of one endpoint merge first (missing fields
+        // filled), then partition by real serial: entries merge across
+        // endpoints only within one identity, so different sensors at this
+        // address stay separate even when one serial appears on two endpoints.
+        std::vector<Gocator::DeviceInfo> endpoints;
+        {
+            std::map<std::string, std::size_t> reportedEndpoints;
+            for (const auto* device : group) {
+                const std::string key = gocator::targetIdForDevice(*device);
+                const auto [entry, inserted] = reportedEndpoints.emplace(key, endpoints.size());
+                if (inserted) {
+                    endpoints.push_back(*device);
+                    continue;
+                }
+                fillMissing(endpoints[entry->second], *device);
+            }
         }
-        // The non-default paired endpoint carries the merged entry.
-        Gocator::DeviceInfo preferred = existing.controlPort == paired->second ? existing : device;
-        fillMissing(preferred, existing.controlPort == paired->second ? device : existing);
-        existing = std::move(preferred);
+        std::vector<std::vector<const Gocator::DeviceInfo*>> subsets;
+        std::vector<std::string> subsetSerials;
+        for (const auto& device : endpoints) {
+            const std::string serial = realSerial(device) ? device.serial : std::string{};
+            const auto found = std::find(subsetSerials.begin(), subsetSerials.end(), serial);
+            if (found == subsetSerials.end()) {
+                subsetSerials.push_back(serial);
+                subsets.push_back({&device});
+            } else {
+                subsets[static_cast<std::size_t>(found - subsetSerials.begin())].push_back(&device);
+            }
+        }
+        for (const auto& subset : subsets) {
+            // Identity carriers (port-0 sensor instances) stay visible to the
+            // shared rule; resolveEndpoint otherwise sees only this subset.
+            std::vector<Gocator::DeviceInfo> scoped;
+            for (const auto* device : subset) scoped.push_back(*device);
+            for (const auto& device : devices) {
+                if (device.controlPort == 0) scoped.push_back(device);
+            }
+            const auto resolved = gocator::resolveEndpoint(scoped, address);
+            if (resolved.singleDevice) {
+                const Gocator::DeviceInfo* base = nullptr;
+                for (const auto* device : subset) {
+                    if (device->controlPort == resolved.port && realSerial(*device)) { base = device; break; }
+                }
+                if (!base) {
+                    for (const auto* device : subset) {
+                        if (device->controlPort == resolved.port) { base = device; break; }
+                    }
+                }
+                if (!base) continue;
+                Gocator::DeviceInfo merged = *base;
+                for (const auto* device : subset) fillMissing(merged, *device);
+                uniqueDevices.push_back(std::move(merged));
+                continue;
+            }
+            std::map<std::string, std::size_t> reported;
+            for (const auto* device : subset) {
+                const std::string key = gocator::targetIdForDevice(*device);
+                const auto [entry, inserted] = reported.emplace(key, uniqueDevices.size());
+                if (inserted) {
+                    uniqueDevices.push_back(*device);
+                    continue;
+                }
+                fillMissing(uniqueDevices[entry->second], *device);
+            }
+        }
     }
     return uniqueDevices;
 }
