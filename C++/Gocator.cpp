@@ -191,8 +191,10 @@ struct Gocator::Impl
     std::atomic<bool> acceptingNotifications{false};
     std::shared_ptr<GoPxLSdk::GoResource> subscribedScanner;
     std::shared_ptr<GoPxLSdk::GoResource> subscribedSensor;
+    std::shared_ptr<GoPxLSdk::GoResource> subscribedSystem;
     std::size_t scannerListenerId = 0;
     std::size_t sensorListenerId = 0;
+    std::size_t systemListenerId = 0;
 
     void notifyResourceChanged(ParameterTarget target)
     {
@@ -250,6 +252,19 @@ struct Gocator::Impl
                     notifyResourceChanged(ParameterTarget::Sensor);
                 });
             system.SetDisconnectHandler([this] { notifyDisconnected(); });
+            // Best effort: not every firmware exposes "/system" as observable. The System
+            // parameters are read live from GoSystem anyway; a notification only refreshes them.
+            try {
+                subscribedSystem = system.Resource("/system");
+                subscribedSystem->Subscribe();
+                systemListenerId = client.AddNotificationListener("/system",
+                    [this](const std::shared_ptr<GoPxLSdk::GoNotificationResponse>&) {
+                        notifyResourceChanged(ParameterTarget::System);
+                    });
+            } catch (...) {
+                subscribedSystem.reset();
+                systemListenerId = 0;
+            }
         } catch (const std::exception& e) {
             if (error) *error = e.what();
             syslog("Gocator parameter subscription failed: " + std::string(e.what()), true);
@@ -276,8 +291,10 @@ struct Gocator::Impl
         if (!connection) {
             scannerListenerId = 0;
             sensorListenerId = 0;
+            systemListenerId = 0;
             subscribedScanner.reset();
             subscribedSensor.reset();
+            subscribedSystem.reset();
             return;
         }
         auto& system = connection->system();
@@ -287,12 +304,16 @@ struct Gocator::Impl
         // only copies the (now cleared) subscription state, so it cannot deadlock with us.
         try { if (scannerListenerId != 0) client.RemoveNotificationListener(scannerListenerId); } catch (...) {}
         try { if (sensorListenerId != 0) client.RemoveNotificationListener(sensorListenerId); } catch (...) {}
+        try { if (systemListenerId != 0) client.RemoveNotificationListener(systemListenerId); } catch (...) {}
         scannerListenerId = 0;
         sensorListenerId = 0;
+        systemListenerId = 0;
         try { if (subscribedScanner) subscribedScanner->Unsubscribe(); } catch (...) {}
         try { if (subscribedSensor) subscribedSensor->Unsubscribe(); } catch (...) {}
+        try { if (subscribedSystem) subscribedSystem->Unsubscribe(); } catch (...) {}
         subscribedScanner.reset();
         subscribedSensor.reset();
+        subscribedSystem.reset();
     }
 
     std::string getSensorPath() const
@@ -1132,7 +1153,7 @@ Gocator::DeviceInfo Gocator::getConnectedDeviceInfo() const
                 GoPxLSdk::GoJson sensor = sensors.At("/0");
                 info.model = sensor.At("/model").Get<std::string>();
                 info.serial = sensor.At("/serialNumber").Get<std::string>();
-                
+
                 if (sensor.HasKey("virtual"))
                 {
                     info.isVirtual = sensor.At("/virtual").Get<bool>();

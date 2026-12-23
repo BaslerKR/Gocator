@@ -17,13 +17,6 @@ option(GOCATOR_BUILD_PLAYGROUND_PLUGIN
     "Build the Gocator Playground device plugin MODULE."
     OFF
 )
-option(GOCATOR_BUILD_PLAYGROUND_LOOPBACK_TESTS
-    "Build the Playground parameter loopback test for the Gocator controller."
-    OFF
-)
-set(GOCATOR_PLAYGROUND_SOURCE_DIR "" CACHE PATH
-    "Playground checkout used only by the opt-in loopback test.")
-
 if(GOCATOR_BUILD_PLAYGROUND_PLUGIN)
     set(GOCATOR_BUILD_PLAYGROUND_ADAPTER ON)
 endif()
@@ -219,8 +212,7 @@ if(GOCATOR_BUILD_PLAYGROUND_ADAPTER)
     add_library(GocatorPlaygroundAdapter STATIC
         Utility/PlaygroundAdapter/GocatorDataSetGraphicsFrameAdapter.h
         Utility/PlaygroundAdapter/GocatorDataSetGraphicsFrameAdapter.cpp
-        Utility/PlaygroundAdapter/GocatorGraphicsFrameStream.h
-        Utility/PlaygroundAdapter/GocatorGraphicsFrameStream.cpp
+        Utility/PlaygroundAdapter/GocatorRangeConversion.h
     )
     add_library(Gocator::PlaygroundAdapter ALIAS GocatorPlaygroundAdapter)
     target_compile_features(GocatorPlaygroundAdapter PUBLIC cxx_std_17)
@@ -266,161 +258,78 @@ if(GOCATOR_BUILD_PLAYGROUND_PLUGIN)
             "GOCATOR_BUILD_PLAYGROUND_ADAPTER."
         )
     endif()
-    if(NOT TARGET Playground::DeviceRuntimeContract)
-        message(FATAL_ERROR
-            "[Gocator] GOCATOR_BUILD_PLAYGROUND_PLUGIN=ON requires "
-            "Playground::DeviceRuntimeContract."
-        )
+    if(NOT COMMAND playground_add_device_plugin)
+        find_package(PlaygroundPluginSDK CONFIG REQUIRED)
     endif()
-    find_package(Qt6 REQUIRED COMPONENTS Core Concurrent Network)
 
-    add_library(GocatorPlugin MODULE
-        Utility/PlaygroundAdapter/Plugin/GocatorPlugin.cpp
-        Utility/PlaygroundAdapter/Source/GocatorSourceController.h
-        Utility/PlaygroundAdapter/Source/GocatorSourceController.cpp
-        Utility/PlaygroundAdapter/Source/GocatorParameterControl.cpp
-        Utility/PlaygroundAdapter/Source/GocatorParameterObservation.cpp
-        Utility/PlaygroundAdapter/Source/GocatorParameterTree.h
-        Utility/PlaygroundAdapter/Source/GocatorParameterTree.cpp
-        Utility/PlaygroundAdapter/Source/GocatorParameterNotifications.h
-        Utility/PlaygroundAdapter/Source/GocatorParameterNotifications.cpp
-    )
-    playground_sdk_add_runtime_contract(GocatorPlugin)
-    set_target_properties(GocatorPlugin PROPERTIES
-        PREFIX ""
-        OUTPUT_NAME GocatorPlugin
-        AUTOMOC ON
-        PLAYGROUND_PLUGIN_PACKAGE
-            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/Package.cmake"
-        PLAYGROUND_PLUGIN_PACKAGE_PAYLOAD_DIR
-            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/Payload"
-    )
-    target_compile_features(GocatorPlugin PRIVATE cxx_std_17)
-    target_include_directories(GocatorPlugin PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Source"
-        "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Plugin"
-    )
-    target_link_libraries(GocatorPlugin PRIVATE
-        Playground::DeviceRuntimeContract
-        Gocator::PlaygroundAdapter
-        Qt6::Core
-        Qt6::Concurrent
-    )
-    set_target_properties(GocatorPlugin PROPERTIES
-        BUILD_RPATH "${GOPXL_SDK_DIR}/lib/${gopxl_platform_dir}"
-        INSTALL_RPATH "@executable_path/../GoPxL-SDK/lib/${gopxl_platform_dir}"
-    )
-    include("${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/RuntimeStaging.cmake")
-    gocator_prepare_playground_plugin_runtime(GocatorPlugin)
-    if(PROJECT_NAME STREQUAL "Gocator" AND PROJECT_IS_TOP_LEVEL)
-        if(APPLE)
-            set_target_properties(GocatorPlugin PROPERTIES BUILD_WITH_INSTALL_RPATH ON
-                INSTALL_RPATH "@loader_path/runtime;@executable_path/../Frameworks")
-        elseif(UNIX)
-            set_target_properties(GocatorPlugin PROPERTIES BUILD_WITH_INSTALL_RPATH ON
-                INSTALL_RPATH "$ORIGIN/runtime")
-        endif()
-        playground_sdk_package_plugin(GocatorPlugin
-            PACKAGE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/Package.cmake"
-            ICON "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/icon.png")
+    # Runtime payload of the bundled GoPxL SDK, staged as runtime/<file> in the package.
+    # The plugin is built Release-only, so a multi-config generator stages the Release dir.
+    if(CMAKE_CONFIGURATION_TYPES)
+        set(gopxl_runtime_dir "${GOPXL_SDK_DIR}/lib/${gopxl_platform_release_dir}")
+    else()
+        set(gopxl_runtime_dir "${GOPXL_SDK_DIR}/lib/${gopxl_platform_dir}")
     endif()
+    if(APPLE)
+        set(gopxl_runtime_names libGoApi.dylib libGoPxLSdk.dylib libkApi.dylib)
+    elseif(WIN32)
+        set(gopxl_runtime_names GoApi.dll GoPxLSdk.dll kApi.dll)
+    else()
+        set(gopxl_runtime_names libGoApi.so libGoPxLSdk.so libkApi.so)
+        if(EXISTS "${gopxl_runtime_dir}/libkFireSync.so")
+            list(APPEND gopxl_runtime_names libkFireSync.so)
+        endif()
+    endif()
+    set(gopxl_runtime_files)
+    foreach(gopxl_runtime_name IN LISTS gopxl_runtime_names)
+        set(gopxl_runtime_file "${gopxl_runtime_dir}/${gopxl_runtime_name}")
+        if(NOT EXISTS "${gopxl_runtime_file}")
+            message(FATAL_ERROR "[Gocator] Required GoPxL runtime is missing: ${gopxl_runtime_file}")
+        endif()
+        list(APPEND gopxl_runtime_files "${gopxl_runtime_file}")
+    endforeach()
+
+    playground_add_device_plugin(GocatorPlugin
+        ID gocator
+        NAME "Gocator"
+        VERSION ${PROJECT_VERSION}
+        DESCRIPTION "Discover and configure Gocator sensors, and acquire profile and surface data."
+        SOURCES
+            Utility/PlaygroundAdapter/Plugin/GocatorPlugin.cpp
+            Utility/PlaygroundAdapter/GocatorParameterTree.cpp
+        LIBRARIES Gocator::PlaygroundAdapter
+        RUNTIME_FILES ${gopxl_runtime_files}
+        ICON "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/icon.png"
+        SUPPORTS_3D
+    )
+
     if(GOCATOR_BUILD_TESTS)
-        add_executable(GocatorParameterControlTests
-            tests/GocatorParameterControlTests.cpp
-            Utility/PlaygroundAdapter/Source/GocatorSourceController.cpp
-            Utility/PlaygroundAdapter/Source/GocatorSourceController.h
-            Utility/PlaygroundAdapter/Source/GocatorParameterControl.cpp
-            Utility/PlaygroundAdapter/Source/GocatorParameterObservation.cpp
-            Utility/PlaygroundAdapter/Source/GocatorParameterTree.h
-            Utility/PlaygroundAdapter/Source/GocatorParameterTree.cpp
-            Utility/PlaygroundAdapter/Source/GocatorParameterNotifications.h
-            Utility/PlaygroundAdapter/Source/GocatorParameterNotifications.cpp)
-        playground_sdk_add_runtime_contract(GocatorParameterControlTests)
-        set_target_properties(GocatorParameterControlTests PROPERTIES AUTOMOC ON)
-        target_link_libraries(GocatorParameterControlTests PRIVATE
-            Playground::DeviceRuntimeContract Gocator::PlaygroundAdapter Qt6::Test Qt6::Concurrent)
+        add_executable(GocatorPluginLogicTests
+            tests/GocatorPluginLogicTests.cpp
+            Utility/PlaygroundAdapter/GocatorParameterTree.cpp
+        )
+        set_target_properties(GocatorPluginLogicTests PROPERTIES AUTOMOC ON)
+        target_include_directories(GocatorPluginLogicTests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter"
+            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Plugin")
+        target_link_libraries(GocatorPluginLogicTests PRIVATE gocator_core GraphicsEngine::Contracts Qt6::Test)
         if(WIN32)
-            add_test(NAME GocatorParameterControlTests COMMAND ${CMAKE_COMMAND} -E env
+            add_test(NAME GocatorPluginLogicTests COMMAND ${CMAKE_COMMAND} -E env
                 "QT_QPA_PLATFORM=offscreen"
                 "PATH=${GOPXL_SDK_DIR}/lib/${gopxl_platform_dir};$<TARGET_FILE_DIR:Qt6::Core>;$ENV{PATH}"
-                $<TARGET_FILE:GocatorParameterControlTests>)
+                $<TARGET_FILE:GocatorPluginLogicTests>)
         else()
-            add_test(NAME GocatorParameterControlTests COMMAND GocatorParameterControlTests)
-            set_tests_properties(GocatorParameterControlTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-        endif()
-
-        add_executable(GocatorConnectionControlTests
-            tests/GocatorConnectionControlTests.cpp
-            Utility/PlaygroundAdapter/Source/GocatorSourceController.cpp
-            Utility/PlaygroundAdapter/Source/GocatorSourceController.h
-            Utility/PlaygroundAdapter/Source/GocatorParameterControl.cpp
-            Utility/PlaygroundAdapter/Source/GocatorParameterObservation.cpp
-            Utility/PlaygroundAdapter/Source/GocatorParameterTree.h
-            Utility/PlaygroundAdapter/Source/GocatorParameterTree.cpp
-            Utility/PlaygroundAdapter/Source/GocatorParameterNotifications.h
-            Utility/PlaygroundAdapter/Source/GocatorParameterNotifications.cpp)
-        playground_sdk_add_runtime_contract(GocatorConnectionControlTests)
-        set_target_properties(GocatorConnectionControlTests PROPERTIES AUTOMOC ON)
-        target_link_libraries(GocatorConnectionControlTests PRIVATE
-            Playground::DeviceRuntimeContract Gocator::PlaygroundAdapter Qt6::Test Qt6::Concurrent)
-        if(WIN32)
-            add_test(NAME GocatorConnectionControlTests COMMAND ${CMAKE_COMMAND} -E env
-                "QT_QPA_PLATFORM=offscreen"
-                "PATH=${GOPXL_SDK_DIR}/lib/${gopxl_platform_dir};$<TARGET_FILE_DIR:Qt6::Core>;$ENV{PATH}"
-                $<TARGET_FILE:GocatorConnectionControlTests>)
-        else()
-            add_test(NAME GocatorConnectionControlTests COMMAND GocatorConnectionControlTests)
-            set_tests_properties(GocatorConnectionControlTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-        endif()
-
-        if(GOCATOR_BUILD_PLAYGROUND_LOOPBACK_TESTS)
-            if(NOT GOCATOR_PLAYGROUND_SOURCE_DIR OR NOT EXISTS
-               "${GOCATOR_PLAYGROUND_SOURCE_DIR}/src/DeviceRuntime/Protocol/DeviceParameterLoopback.cpp")
-                message(FATAL_ERROR
-                    "[Gocator] GOCATOR_BUILD_PLAYGROUND_LOOPBACK_TESTS=ON requires "
-                    "GOCATOR_PLAYGROUND_SOURCE_DIR to name a Playground checkout."
-                )
-            endif()
-            set(gocator_loopback_sources
-                tests/GocatorParameterLoopbackTests.cpp
-                Utility/PlaygroundAdapter/Source/GocatorSourceController.cpp
-                Utility/PlaygroundAdapter/Source/GocatorSourceController.h
-                Utility/PlaygroundAdapter/Source/GocatorParameterControl.cpp
-                Utility/PlaygroundAdapter/Source/GocatorParameterObservation.cpp
-                Utility/PlaygroundAdapter/Source/GocatorParameterTree.h
-                Utility/PlaygroundAdapter/Source/GocatorParameterTree.cpp
-                Utility/PlaygroundAdapter/Source/GocatorParameterNotifications.h
-                Utility/PlaygroundAdapter/Source/GocatorParameterNotifications.cpp
-                "${GOCATOR_PLAYGROUND_SOURCE_DIR}/src/DeviceRuntime/Protocol/DeviceParameterLoopback.cpp"
-                "${GOCATOR_PLAYGROUND_SOURCE_DIR}/src/DeviceRuntime/Protocol/DeviceParameterService.cpp"
-                "${GOCATOR_PLAYGROUND_SOURCE_DIR}/src/DeviceRuntime/Protocol/DeviceRuntimeProtocol.cpp")
-            add_executable(GocatorParameterLoopbackTests ${gocator_loopback_sources}
-                "${GOCATOR_PLAYGROUND_SOURCE_DIR}/src/DeviceRuntime/Contract/AbstractSourceController.h")
-            set_target_properties(GocatorParameterLoopbackTests PROPERTIES AUTOMOC ON)
-            target_include_directories(GocatorParameterLoopbackTests BEFORE PRIVATE
-                "${GOCATOR_PLAYGROUND_SOURCE_DIR}/src")
-            target_link_libraries(GocatorParameterLoopbackTests PRIVATE
-                Playground::DeviceRuntimeContract Gocator::PlaygroundAdapter
-                Qt6::Test Qt6::Concurrent Qt6::Network)
-            if(WIN32)
-                add_test(NAME GocatorParameterLoopbackTests COMMAND ${CMAKE_COMMAND} -E env
-                    "QT_QPA_PLATFORM=offscreen"
-                    "PATH=${GOPXL_SDK_DIR}/lib/${gopxl_platform_dir};$<TARGET_FILE_DIR:Qt6::Core>;$ENV{PATH}"
-                    $<TARGET_FILE:GocatorParameterLoopbackTests>)
-            else()
-                add_test(NAME GocatorParameterLoopbackTests COMMAND GocatorParameterLoopbackTests)
-                set_tests_properties(GocatorParameterLoopbackTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-            endif()
+            add_test(NAME GocatorPluginLogicTests COMMAND GocatorPluginLogicTests)
+            set_tests_properties(GocatorPluginLogicTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
         endif()
     endif()
 
     message(STATUS "[Gocator] GocatorPlugin enabled.")
 endif()
 
-# Keep contract assertions active in Release validation.
-foreach(module_test IN ITEMS GocatorGraphicsFrameAdapterTests GocatorParameterControlTests GocatorConnectionControlTests GocatorParameterLoopbackTests GocatorSelectionTests GocatorConnectionStateTests)
+# Keep contract assertions active in Release validation and run every test offscreen.
+foreach(module_test IN ITEMS GocatorGraphicsFrameAdapterTests GocatorPluginLogicTests GocatorSelectionTests GocatorConnectionStateTests GocatorOutputPreparationTests)
     if(TARGET ${module_test})
+        set_tests_properties(${module_test} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
         target_compile_options(${module_test} PRIVATE
             $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>)
