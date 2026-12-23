@@ -11,7 +11,8 @@ private slots:
     void stageFailuresAndContinuation();
     void removeFailureIsTolerated();
     void liveSourceUsesObservedMode();
-    void unavailableScanModeCannotReachOutputMutation();
+    void unusableScanModeCannotReachOutputMutation_data();
+    void unusableScanModeCannotReachOutputMutation();
 };
 
 void GocatorOutputPreparationTests::stageFailuresAndContinuation_data()
@@ -62,24 +63,42 @@ void GocatorOutputPreparationTests::liveSourceUsesObservedMode()
         std::string("scan:engine:scanner-0:topUniformProfile"));
     QCOMPARE(gocator::readLiveOutputSource("engine", [] { return 3; }),
         std::string("scan:engine:scanner-0:topUniformSurface"));
+    QCOMPARE(gocator::readLiveOutputSource("LMIConfocalLineProfiler", [] { return 2; }),
+        std::string("scan:LMIConfocalLineProfiler:scanner-0:topUniformProfileLayer0"));
     QCOMPARE(gocator::readLiveOutputSource("LMIConfocalLineProfiler", [] { return 3; }),
         std::string("scan:LMIConfocalLineProfiler:scanner-0:topUniformSurfaceLayer0"));
 }
 
-void GocatorOutputPreparationTests::unavailableScanModeCannotReachOutputMutation()
+void GocatorOutputPreparationTests::unusableScanModeCannotReachOutputMutation_data()
 {
+    QTest::addColumn<int>("mode");
+    QTest::newRow("read-failure") << -1;
+    QTest::newRow("unsupported-mode") << 1;
+    QTest::newRow("unknown-mode") << 99;
+}
+
+void GocatorOutputPreparationTests::unusableScanModeCannotReachOutputMutation()
+{
+    QFETCH(int, mode);
     int reads = 0;
-    bool mutated = false;
+    QStringList mutations;
+    std::vector<gocator::OutputPreparationFailure> observations;
     const auto prepare = [&] {
-        const auto source = gocator::readLiveOutputSource("engine", [&]() -> int {
+        (void)gocator::readLiveOutputSource("engine", [&]() -> int {
             ++reads;
-            throw std::runtime_error("scanMode unavailable");
+            if (mode < 0) throw std::runtime_error("scanMode unavailable");
+            return mode;
         });
-        mutated = !source.empty();
     };
-    QVERIFY_EXCEPTION_THROWN(prepare(), std::runtime_error);
+    gocator::prepareOutput(prepare,
+        [&] { mutations.append("enable"); },
+        [&] { mutations.append("remove"); },
+        [&] { mutations.append("register"); },
+        [&](auto stage) { observations.push_back(stage); });
     QCOMPARE(reads, 1);
-    QVERIFY(!mutated);
+    QVERIFY(mutations.empty());
+    QCOMPARE(observations.size(), std::size_t{1});
+    QCOMPARE(observations.front(), gocator::OutputPreparationFailure::Preparation);
 }
 
 QTEST_APPLESS_MAIN(GocatorOutputPreparationTests)

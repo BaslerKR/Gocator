@@ -3,6 +3,7 @@
 #include "Gocator.h"
 
 #include <exception>
+#include <stdexcept>
 #include <utility>
 
 namespace gocator {
@@ -11,7 +12,10 @@ namespace gocator {
 template<class ReadMode>
 [[nodiscard]] std::string readLiveOutputSource(const std::string& engineId, ReadMode&& readMode)
 {
-    const bool surface = std::forward<ReadMode>(readMode)() == 3;
+    const int mode = std::forward<ReadMode>(readMode)();
+    if (mode != 2 && mode != 3)
+        throw std::runtime_error("Gocator live output requires Profile or Surface scan mode.");
+    const bool surface = mode == 3;
     const bool confocal = engineId == "LMIConfocalLineProfiler";
     return "scan:" + engineId + ":scanner-0:" + (surface
         ? (confocal ? "topUniformSurfaceLayer0" : "topUniformSurface")
