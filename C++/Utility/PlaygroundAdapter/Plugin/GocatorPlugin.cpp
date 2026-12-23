@@ -541,10 +541,15 @@ protected:
         const std::string targetId = gocator::targetIdForEndpoint(connected.address, connected.controlPort);
         probe.close(false);
         if (connected.address.empty()) return std::nullopt;
-        const auto entries = gocator_catalog::catalog({connected});
-        if (entries.empty() || gocator_catalog::connectTarget(entries.front()) != targetId)
-            return std::nullopt;
-        return entries.front();
+        // A connection reports its sensor differently from a search, and a device has one id. The
+        // connection describes only a device that no search reaches, for example behind a router.
+        if (const auto known = gocator_catalog::announcedEntry(m_devices, targetId)) return known;
+        auto devices = m_discovery.discoverDevices();
+        if (const auto found = gocator_catalog::announcedEntry(devices, targetId)) {
+            m_devices = std::move(devices);
+            return found;
+        }
+        return gocator_catalog::announcedEntry({connected}, targetId);
     }
 
     std::unique_ptr<playground::Device> createDevice(const playground::DeviceInfo& info) override

@@ -7,12 +7,12 @@
 
 #include <GoPxLSdk/GoJson.h>
 
-#include <algorithm>
 #include <chrono>
 #include <clocale>
 #include <condition_variable>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -71,6 +71,7 @@ private slots:
     void integerBoundOutOfRangeIsMarked();
     void catalogDeduplicatesEndpoints();
     void catalogStableIdentity();
+    void endpointKeepsItsIdInEverySearch();
     void anomalyWarningsAllReported();
     void subscriptionRequiresConnection();
     void disconnectCallbackFenced();
@@ -208,17 +209,8 @@ void GocatorPluginLogicTests::catalogDeduplicatesEndpoints()
     QCOMPARE(gocator_catalog::connectTarget(entries[1]), std::string("10.0.0.6"));
     QCOMPARE(gocator_catalog::connectTarget(entries[2]), std::string("10.0.0.6:3602"));
 
-    // One sensor on two endpoints: each entry has its own id, in either search order.
-    QCOMPARE(entries[1].id, std::string("4021-222@10.0.0.6"));
-    QCOMPARE(entries[2].id, std::string("4021-222@10.0.0.6:3602"));
-    const auto reversed = gocator_catalog::catalog({devices.rbegin(), devices.rend()});
-    QCOMPARE(reversed.size(), std::size_t{3});
-    for (const auto& entry : reversed) {
-        const auto same = std::find_if(entries.begin(), entries.end(),
-            [&entry](const playground::DeviceInfo& other) { return other.id == entry.id; });
-        QVERIFY(same != entries.end());
-        QCOMPARE(gocator_catalog::connectTarget(entry), gocator_catalog::connectTarget(*same));
-    }
+    QCOMPARE(entries[1].id, std::string("4021-222"));
+    QCOMPARE(entries[2].id, std::string("4021-222:3602"));
     QVERIFY(entries[0].name.find("4021") != std::string::npos);
 }
 
@@ -244,6 +236,44 @@ void GocatorPluginLogicTests::catalogStableIdentity()
     QCOMPARE(virtuals[0].id, std::string("10.0.0.8"));
     QCOMPARE(virtuals[1].id, std::string("10.0.0.9"));
     QVERIFY(virtuals[0].id != virtuals[1].id);
+}
+
+void GocatorPluginLogicTests::endpointKeepsItsIdInEverySearch()
+{
+    const std::vector<Gocator::DeviceInfo> devices{
+        {"10.0.0.6", "4021", "222", false, gocator::kDefaultControlPort},
+        {"10.0.0.6", "4021", "222", false, 3602},
+        {"10.0.0.8", "", "0", true, gocator::kDefaultControlPort},
+        {"10.0.0.8", "4021", "191720", true, 4400},
+    };
+    const auto all = gocator_catalog::catalog(devices);
+    QCOMPARE(all.size(), devices.size());
+    std::set<std::string> ids;
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+        QVERIFY(ids.insert(all[i].id).second);
+        const auto target = gocator_catalog::connectTarget(all[i]);
+        QCOMPARE(target, gocator::targetIdForDevice(devices[i]));
+
+        // The other answers of the search are missing.
+        const auto alone = gocator_catalog::catalog({devices[i]});
+        QCOMPARE(alone.size(), std::size_t{1});
+        QCOMPARE(alone.front().id, all[i].id);
+
+        // The user typed the address.
+        const auto typed = gocator_catalog::announcedEntry(devices, target);
+        QVERIFY(typed.has_value());
+        QCOMPARE(typed->id, all[i].id);
+        QCOMPARE(gocator_catalog::connectTarget(*typed), target);
+    }
+    QVERIFY(!gocator_catalog::announcedEntry(devices, "10.0.0.6:4500").has_value());
+
+    // One sensor on two networks is one device.
+    const auto twoNetworks = gocator_catalog::catalog({
+        Gocator::DeviceInfo{"10.0.0.6", "4021", "222", false, gocator::kDefaultControlPort},
+        Gocator::DeviceInfo{"10.1.0.6", "4021", "222", false, gocator::kDefaultControlPort},
+    });
+    QCOMPARE(twoNetworks.size(), std::size_t{1});
+    QCOMPARE(gocator_catalog::connectTarget(twoNetworks.front()), std::string("10.0.0.6"));
 }
 
 void GocatorPluginLogicTests::anomalyWarningsAllReported()

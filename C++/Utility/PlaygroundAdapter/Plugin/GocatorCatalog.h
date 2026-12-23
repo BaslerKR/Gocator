@@ -4,11 +4,11 @@
  * @file GocatorCatalog.h
  * @brief Turns discovered Gocator devices into stable catalog entries.
  *
- * Deduplication and identity follow the former controller: one entry per target endpoint,
- * duplicate endpoints merged, and a stable id from model and serial number (an address only
- * for virtual or serial-less sensors, which have no stable serial). When one sensor answers on
- * several endpoints, their ids also contain the endpoint, because an id must name one entry.
- * The connect target ("address" or "address:port") travels in the details under "Address".
+ * There is one entry per target endpoint. Its id depends only on what that endpoint announces,
+ * never on the other search results, because a search can miss an answer: model and serial
+ * number, and the control port unless it is the default one. A sensor keeps this id when its
+ * address changes. A virtual or serial-less sensor has no stable serial, so its id is the
+ * endpoint. The connect target ("address" or "address:port") is the detail "Address".
  */
 
 #include <Playground/DevicePlugin.h>
@@ -18,7 +18,10 @@
 
 #include <cctype>
 #include <map>
+#include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace gocator_catalog
@@ -55,7 +58,10 @@ inline std::string stableDeviceId(const Gocator::DeviceInfo& device)
         std::string id = device.model;
         for (auto& c : id)
             if (std::isspace(static_cast<unsigned char>(c))) c = '-';
-        return id + "-" + device.serial;
+        id += "-" + device.serial;
+        if (device.controlPort != gocator::kDefaultControlPort)
+            id += ":" + std::to_string(device.controlPort);
+        return id;
     }
     return gocator::targetIdForDevice(device);
 }
@@ -87,14 +93,22 @@ inline std::string connectTarget(const playground::DeviceInfo& info)
 inline std::vector<playground::DeviceInfo> catalog(const std::vector<Gocator::DeviceInfo>& devices)
 {
     std::vector<playground::DeviceInfo> result;
-    std::map<std::string, int> uses;
+    std::set<std::string> ids;
     for (const auto& device : normalizedDevices(devices)) {
-        result.push_back(catalogEntry(device));
-        ++uses[result.back().id];
+        auto entry = catalogEntry(device);
+        // The same id here means one sensor that answers on several addresses.
+        if (ids.insert(entry.id).second) result.push_back(std::move(entry));
     }
-    for (auto& entry : result)
-        if (uses[entry.id] > 1) entry.id += "@" + connectTarget(entry);
     return result;
+}
+
+/** The entry that a search shows for this endpoint, so that both ways to a device give one id. */
+inline std::optional<playground::DeviceInfo> announcedEntry(
+    const std::vector<Gocator::DeviceInfo>& devices, const std::string& targetId)
+{
+    for (const auto& device : normalizedDevices(devices))
+        if (gocator::targetIdForDevice(device) == targetId) return catalogEntry(device);
+    return std::nullopt;
 }
 
 } // namespace gocator_catalog
