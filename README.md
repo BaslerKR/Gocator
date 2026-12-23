@@ -92,43 +92,27 @@ Every anomaly is counted in a fixed-capacity per-dataset record (`GocatorFrameAn
 
 ## Emulator validation on Windows
 
-No GoPxL emulator runs on macOS or Linux here, so the sensor paths are proven
-on a Windows machine with the GoPxL emulator (a virtual 4021-class sensor).
-Build and test first (next section), then:
+The GoPxL emulator (virtual 4021-class sensor) runs only on Windows; the steps
+below need that machine and are not run by CI. Start the emulator, load a
+recording and press Play, then build the plugin as below and open it in
+Playground (type the emulator `address` or `address:port` if broadcast
+discovery cannot reach it):
 
-1. Start the emulator, load a recording and press Play so datasets flow. Note
-   the emulator address the GoPxL tools show for this instance.
-2. In Playground, add the Gocator plugin. Discovery should list the virtual
-   sensor once; if the emulator is not reachable by broadcast discovery, type
-   its `address` (or `address:port` for a non-default control port) instead.
-   Expected: one entry named after model/serial, address in the details, and
-   opening it succeeds within the vendor connect timeout. A wrong port or a
-   silent address ends as "not found" after that timeout (up to about two
-   minutes for a silently dropping address, fast for a refused port).
-3. Open the session and check the parameters: System shows the running state
-   and Quick edit; Scanner and Sensor show their schema leaves grouped with
-   units and bounds. Change the exposure in the emulator/second client.
-   Expected: the Playground value follows within about a second without
-   reopening the session. Change the scan mode in the second client.
-   Expected: leaves that only exist in the other mode appear or vanish in the
-   panel; the session stays open.
-4. Start Live. Expected: range (and image, if the recording has one) frames
-   arrive and the 3D view updates. Stop the emitter in the second client;
-   expected: no new frames and a warning in the log, the session stays open
-   until the connection itself drops, which ends it as lost. Local Stop must
-   never pause the emulator replay owned by the second client.
-5. Stop Live, then Single. Expected: exactly one dataset is delivered and
-   capture stops by itself. Pause the replay before a Single with a dataset
-   that contains no usable image or range; expected: the Single fails at once
-   with that reason instead of waiting for the 30 s timeout.
-6. Open a second Playground session to the same emulator while the first is
-   Live. Expected: it attaches without a duplicate-start refusal, and stopping
-   it leaves the first session (and the replay) running.
-7. Write one harmless Scanner parameter (for example the exposure) and read it
-   back; restore the original value afterwards. Expected: the write is
-   accepted while Live is running or refused with the GoPxL reason, and the
-   readback shows the sensor state. Never write firmware, applets, network
-   settings or user sets during this check.
+- Discovery/typed address: the sensor appears once with a model+serial id and
+  its address in the details; a wrong port ends as "not found" after the
+  vendor connect timeout.
+- Parameters: System/Scanner/Sensor leaves show with groups, units and
+  bounds. Change exposure in the second client: the value follows within
+  about a second without reopening. Change scan mode there: leaves appear or
+  vanish in the panel, the session stays open.
+- Live: frames arrive and the 3D view updates. Local Stop never pauses the
+  emulator replay. A dropped connection ends the session as lost.
+- Single: exactly one dataset is delivered and capture stops. A dataset with
+  no usable image/range fails Single at once with that reason.
+- Second session to the same emulator while the first is Live: it attaches
+  without a duplicate-start refusal, and stopping it leaves the first running.
+- Write one harmless parameter (for example exposure), read it back and
+  restore it. Never write firmware, applets, network settings or user sets.
 
 ## Installed consumer SDK plugin build
 
