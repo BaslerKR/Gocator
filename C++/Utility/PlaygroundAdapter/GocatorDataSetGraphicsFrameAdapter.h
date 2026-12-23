@@ -38,7 +38,6 @@ struct GocatorRangeRejection {
     std::uint32_t part = (std::numeric_limits<std::uint32_t>::max)();
     std::uint32_t width = 0;
     std::uint32_t height = 0;
-    std::uint64_t requestedStorageBytes = 0;
     bool frameRetained = false;
     bool imageRetained = false;
     bool rangeRetained = false;

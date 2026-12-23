@@ -1193,7 +1193,7 @@ int main()
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
         assert(storageError == GraphicsFrameError::NoReadyCredit);
         assert(rejection.reason == Rejection::StorageRefused);
-        assert(rejection.part == 1U && rejection.requestedStorageBytes > 0U);
+        assert(rejection.part == 1U);
         assert(!rejection.rangeRetained);
         assert(refusing.liveAllocations() == 0U);
     }
@@ -1336,7 +1336,7 @@ int main()
         dataSet.Add(surface);
         assert(!convertFrameWithRejection(adapter, dataSet, refusing, rejection).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
-        assert(rejection.reason == Rejection::StorageRefused && rejection.requestedStorageBytes > 0U);
+        assert(rejection.reason == Rejection::StorageRefused);
         assert(!rejection.rangeRetained && !rejection.imageRetained);
         assert(refusing.liveAllocations() == 0U);
     }

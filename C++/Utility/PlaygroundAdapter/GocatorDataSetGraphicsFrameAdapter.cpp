@@ -2,9 +2,6 @@
 
 #include "GocatorRangeConversion.h"
 
-using graphics_frame_detail::GraphicsRangeFrameLayout;
-using graphics_frame_detail::GraphicsRangeWriteLayout;
-
 #include <GoPxLSdk/GoDataSet.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpImage.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpMsgDef.h>
@@ -592,25 +589,28 @@ void fillImageBytes(const ImageLayout& layout, std::uint8_t* const destination) 
     }
 }
 
-/** Offset of the next @p bytes at @p alignment inside one reserved block; false on overflow. */
-[[nodiscard]] bool appendOffset(std::size_t& cursor, const std::size_t bytes,
-                                const std::size_t alignment, std::size_t& offset) noexcept
+/**
+ * Appends @p bytes at @p alignment, a power of two, to the block that @p cursor measures and returns
+ * their offset. Nothing changes when the sum overflows, which only a wrong declared size can cause.
+ */
+[[nodiscard]] std::optional<std::size_t> appendAligned(std::size_t& cursor, const std::size_t bytes,
+                                                       const std::size_t alignment) noexcept
 {
-    const std::size_t mask = alignment - 1U;
-    const std::size_t aligned = (cursor + mask) & ~mask;
-    if (bytes > (std::numeric_limits<std::size_t>::max)() - aligned) return false;
-    offset = aligned;
-    cursor = aligned + bytes;
-    return true;
+    constexpr std::size_t maximum = (std::numeric_limits<std::size_t>::max)();
+    const std::size_t padding = (alignment - cursor % alignment) % alignment;
+    if (padding > maximum - cursor || bytes > maximum - cursor - padding) return std::nullopt;
+    const std::size_t offset = cursor + padding;
+    cursor = offset + bytes;
+    return offset;
 }
 
-/** Fitted range conversion: metadata, planned writer layout, and borrowed SDK sample pointers. */
+/** Fitted range conversion: metadata, channels, and borrowed SDK sample pointers. */
 struct RangeConversion
 {
     enum class Codec { UniformSurface, SurfacePointCloud, UniformProfile, ProfilePointCloud };
 
     Codec codec = Codec::UniformSurface;
-    GraphicsRangeFrameLayout layout;
+    GraphicsRangeChannel channels = GraphicsRangeChannel::None;
     RangeFrame fields;
     int width = 0;
     int height = 0;
@@ -623,7 +623,6 @@ struct RangeConversion
     std::size_t intensityColumns = 0;
     kPoint3d64f resolution{};
     kPoint3d64f offset{};
-    GraphicsRangeWriteLayout writePlan;
 };
 
 [[nodiscard]] constexpr std::size_t samplesPerPoint(const RangeConversion::Codec codec) noexcept
@@ -742,18 +741,8 @@ void fillRangeSamples(const RangeConversion& conversion, const RangeChannels& ch
             }
         }
     }
-    if (conversion.layout.channels.intensity && channels.intensity != nullptr)
+    if (channels.intensity != nullptr)
         fillIntensity(conversion, channels.intensity);
-}
-
-/** Builder channels for one fitted range conversion. */
-[[nodiscard]] GraphicsRangeChannel rangeChannels(const RangeConversion& conversion) noexcept
-{
-    GraphicsRangeChannel channels = GraphicsRangeChannel::None;
-    if (conversion.layout.channels.x) channels = channels | GraphicsRangeChannel::XY;
-    if (conversion.layout.channels.validMask) channels = channels | GraphicsRangeChannel::ValidMask;
-    if (conversion.layout.channels.intensity) channels = channels | GraphicsRangeChannel::Intensity;
-    return channels;
 }
 
 /** Borrowed SDK views and calibration of one range message. */
@@ -835,8 +824,7 @@ struct RangePartPlan
 
     struct Fit
     {
-        GraphicsRangeFrameLayout layout;
-        GraphicsRangeWriteLayout writePlan;
+        GraphicsRangeChannel channels = GraphicsRangeChannel::None;
         std::size_t width = 0;
         std::size_t height = 0;
     };
@@ -847,7 +835,7 @@ struct RangePartPlan
             lastFailure = RangeReason::InvalidDimensions;
             return std::nullopt;
         }
-        if (height > (std::numeric_limits<std::size_t>::max)() / width / pointSamples) {
+        if (height > intMax / width) { // A RangeFrame counts its samples in an int.
             lastFailure = RangeReason::SizeLimitExceeded;
             return std::nullopt;
         }
@@ -863,20 +851,11 @@ struct RangePartPlan
         Fit fit;
         fit.width = width;
         fit.height = height;
-        fit.layout.width = static_cast<int>(width);
-        fit.layout.height = static_cast<int>(height);
-        fit.layout.channels.x = input.codec == RangeConversion::Codec::SurfacePointCloud
-            || input.codec == RangeConversion::Codec::ProfilePointCloud;
-        fit.layout.channels.y = fit.layout.channels.x;
-        fit.layout.channels.validMask = invalid;
-        fit.layout.channels.intensity = intensityBits != 0U;
-        const auto writePlan = graphics_frame_detail::planGraphicsRangeWrite(fit.layout);
-        if (!writePlan) {
-            lastFailure = writePlan.error() == GraphicsFrameError::Capacity
-                ? RangeReason::SizeLimitExceeded : RangeReason::InvalidDimensions;
-            return std::nullopt;
-        }
-        fit.writePlan = writePlan.value();
+        if (input.codec == RangeConversion::Codec::SurfacePointCloud
+            || input.codec == RangeConversion::Codec::ProfilePointCloud)
+            fit.channels |= GraphicsRangeChannel::XY;
+        if (invalid) fit.channels |= GraphicsRangeChannel::ValidMask;
+        if (intensityBits != 0U) fit.channels |= GraphicsRangeChannel::Intensity;
         return fit;
     };
 
@@ -913,9 +892,9 @@ struct RangePartPlan
 
     RangeConversion conversion;
     conversion.codec = input.codec;
-    conversion.layout = fit->layout;
-    conversion.width = fit->layout.width;
-    conversion.height = fit->layout.height;
+    conversion.channels = fit->channels;
+    conversion.width = static_cast<int>(fit->width);
+    conversion.height = static_cast<int>(fit->height);
     conversion.samples = samples;
     conversion.sourceRows = rows;
     conversion.sourceColumns = columns;
@@ -925,14 +904,12 @@ struct RangePartPlan
     conversion.intensityColumns = intensityColumns;
     conversion.resolution = input.resolution;
     conversion.offset = input.offset;
-    conversion.writePlan = fit->writePlan;
     applyCommonFrameFields(conversion.fields, conversion.width, conversion.height,
         conversion.resolution, conversion.offset, frameId(message, stamp));
     if (input.profile) conversion.fields.yScale = 1.0;
-    if (conversion.codec == RangeConversion::Codec::SurfacePointCloud
-        || conversion.codec == RangeConversion::Codec::ProfilePointCloud)
+    if (hasGraphicsRangeChannel(conversion.channels, GraphicsRangeChannel::XY))
         conversion.fields.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
-    if (conversion.layout.channels.intensity)
+    if (hasGraphicsRangeChannel(conversion.channels, GraphicsRangeChannel::Intensity))
     {
         conversion.fields.intensityBits = intensityBits;
         conversion.fields.intensityField.bitsPerSample = intensityBits;
@@ -1128,37 +1105,21 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
     }
     if (imageSlots == 0U && rangeSlots == 0U) return {};
 
-    // Plan the exact destination footprint in reserve order: image-like parts first, then
-    // ranges. A part whose size cannot be added to the frame total is skipped with its diagnostic;
-    // the other parts still publish. This is a property of the part, not a storage refusal.
-    std::size_t sampleBytes = 0U;
+    // The images share one block that is reserved for them. An image whose declared size cannot be
+    // added to it is skipped with its diagnostic; the other parts still publish.
+    std::size_t imageBytes = 0U;
+    std::array<std::size_t, kMaxParts> imageOffsets{};
     std::size_t liveImages = 0U;
-    std::size_t liveRanges = 0U;
-    for (auto& part : images) {
-        if (!part) continue;
-        if (!graphics_frame_detail::appendGraphicsAligned(sampleBytes, part->layout.size, imageAlignment(part->layout.pixelFormat))) {
-            sink.image(evidenceFromLayout(part->layout, GraphicsImageFailure::ExtentOverflow));
-            part.reset();
-            continue;
+    for (std::size_t index = 0; index < imageSlots; ++index) {
+        const ImageLayout& layout = images[index]->layout;
+        if (const auto offset = appendAligned(imageBytes, layout.size, imageAlignment(layout.pixelFormat))) {
+            imageOffsets[index] = *offset;
+            ++liveImages;
+        } else {
+            sink.image(evidenceFromLayout(layout, GraphicsImageFailure::ExtentOverflow));
+            images[index].reset();
         }
-        ++liveImages;
     }
-    for (auto& part : ranges) {
-        if (!part) continue;
-        if (!graphics_frame_detail::appendGraphicsAligned(sampleBytes, part->conversion.writePlan.totalBytes,
-                           part->conversion.writePlan.alignment)) {
-            GocatorRangeRejection evidence;
-            evidence.reason = RangeReason::SizeLimitExceeded;
-            evidence.part = part->index;
-            evidence.width = static_cast<std::uint32_t>(part->conversion.width);
-            evidence.height = static_cast<std::uint32_t>(part->conversion.height);
-            sink.range(evidence);
-            part.reset();
-            continue;
-        }
-        ++liveRanges;
-    }
-    if (liveImages == 0U && liveRanges == 0U) return {};
 
     const auto firstImagePart = [&]() -> const ImagePart* {
         for (const auto& part : images) if (part) return &*part;
@@ -1178,7 +1139,6 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
             evidence.reason = RangeReason::StorageRefused;
             evidence.width = static_cast<std::uint32_t>(range->conversion.width);
             evidence.height = static_cast<std::uint32_t>(range->conversion.height);
-            evidence.requestedStorageBytes = sampleBytes;
             evidence.part = range->index;
             sink.range(evidence);
         } else if (const auto* image = firstImagePart()) {
@@ -1198,7 +1158,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         if (!part) continue;
         const PartName name = partName(false, addedRangeCount);
         auto range = builder.addRange(name.id, part->conversion.width, part->conversion.height,
-                                      rangeChannels(part->conversion), name.display, "primary");
+                                      part->conversion.channels, name.display, "primary");
         RangeFrame& fields = *range;
         const RangeFrame& fitted = part->conversion.fields;
         fields.lengthUnit = fitted.lengthUnit;
@@ -1222,19 +1182,10 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
     // Images keep their fitted stride: fill one reserved block (the builder's single commit
     // also places the pending ranges behind it) and add each image in place from that block.
     if (liveImages != 0U) {
-        std::size_t imageBytes = 0U;
-        std::array<std::size_t, kMaxParts> imageOffsets{};
-        for (std::size_t index = 0; index < images.size(); ++index) {
-            if (!images[index]) continue;
-            std::size_t offset = 0U;
-            if (!appendOffset(imageBytes, images[index]->layout.size,
-                              imageAlignment(images[index]->layout.pixelFormat), offset))
-                noteStorageRefused();
-            imageOffsets[index] = offset;
-        }
-        std::uint8_t* const reserved = conversion.storageFailed ? nullptr : builder.reserve(imageBytes);
-        if (reserved == nullptr && !conversion.storageFailed) noteStorageRefused();
-        if (!conversion.storageFailed) {
+        std::uint8_t* const reserved = builder.reserve(imageBytes);
+        if (reserved == nullptr) {
+            noteStorageRefused();
+        } else {
             std::size_t addedImages = 0U;
             for (std::size_t index = 0; index < images.size(); ++index) {
                 if (!images[index]) continue;
@@ -1296,7 +1247,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
                 auto& entry = anomalies->ranges[index];
                 entry.frameRetained = true;
                 entry.imageRetained = liveImages != 0U;
-                entry.rangeRetained = liveRanges != 0U;
+                entry.rangeRetained = rangeSlots != 0U;
             }
             for (std::size_t index = 0; index < anomalies->imageCount; ++index)
                 anomalies->images[index].imageRetained = liveImages != 0U;
