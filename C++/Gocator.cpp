@@ -1148,14 +1148,14 @@ std::vector<Gocator::DeviceInfo> Gocator::discoverDevices(std::string* error)
         result.reserve(devices.size());
         for (const auto& d : devices)
         {
-            // Remote port-0 sensor instances cannot be connected to directly, but
-            // their appId and serial are the identity evidence that shows which
-            // local instance hosts the sensor; keep them for endpoint resolution.
-            const bool identityCarrier = d.remote && d.controlPort == 0 && d.serialNumber != 0;
-            if (!d.canConnectLocally() && !identityCarrier) continue;
+            if (!d.canConnectLocally()) continue;
+            // Judged from the instance itself: a sensor that it hosts adds a model and a
+            // serial number to show, but does not turn an application into a sensor.
             bool isVirt = (d.serialNumber == 0 || d.deviceModel.empty() || d.webPort == 8100);
-            result.push_back({d.address, d.deviceModel, std::to_string(d.serialNumber), isVirt,
-                d.controlPort, d.appId});
+            const auto* sensor = gocator::hostedSensor(devices, d);
+            const auto& identity = sensor ? *sensor : d;
+            result.push_back({d.address, identity.deviceModel, std::to_string(identity.serialNumber),
+                isVirt, d.controlPort});
         }
         syslog("Gocator discovery completed: " + std::to_string(result.size()) + " device(s) available.");
         setCachedDevices(result);

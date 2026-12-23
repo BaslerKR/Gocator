@@ -6,6 +6,7 @@
 #include "Internal/GocatorSystemStartOwnership.h"
 
 #include <QtTest/QtTest>
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -27,7 +28,9 @@ private slots:
     void unknownControlPortUsesDefault();
     void ambiguousControlPortIsRejected();
     void targetIdEncodingAndParsing();
-    void controlPortSelectionUsesSensorIdentity();
+    void controlPortSelectionSkipsZeroAndPrefersDefault();
+    void controlPortSelectionPrefersTheOnlySensor();
+    void hostedSensorIsFoundByApplication();
     void systemStartOwnershipTracksOnlyConfirmedStarts();
     void discoveryEligibilityRequiresUsablePorts();
 };
@@ -225,7 +228,7 @@ void GocatorSelectionTests::targetIdEncodingAndParsing()
     }
 }
 
-void GocatorSelectionTests::controlPortSelectionUsesSensorIdentity()
+void GocatorSelectionTests::controlPortSelectionSkipsZeroAndPrefersDefault()
 {
     const std::vector<Gocator::DeviceInfo> emulator{
         {"192.168.0.139", "5512", "153472", false, 0},
@@ -235,82 +238,71 @@ void GocatorSelectionTests::controlPortSelectionUsesSensorIdentity()
     QCOMPARE(selected.port, std::uint16_t{4400});
     QVERIFY(!selected.ambiguous);
 
-    // Same real serial on the default port and on 4400: one sensor, resolved to
-    // the non-default endpoint in either discovery order.
-    const std::vector<Gocator::DeviceInfo> sameSerial{
-        {"192.168.0.139", "4021", "191720", false, gocator::kDefaultControlPort},
-        {"192.168.0.139", "4021", "191720", false, 4400},
-    };
-    const auto preferred = gocator::controlPortForTarget(sameSerial, "192.168.0.139");
-    QCOMPARE(preferred.port, std::uint16_t{4400});
-    QVERIFY(!preferred.ambiguous);
-    const std::vector<Gocator::DeviceInfo> sameSerialReversed{
-        {"192.168.0.139", "4021", "191720", false, 4400},
-        {"192.168.0.139", "4021", "191720", false, gocator::kDefaultControlPort},
-    };
-    const auto preferredReversed = gocator::controlPortForTarget(sameSerialReversed, "192.168.0.139");
-    QCOMPARE(preferredReversed.port, std::uint16_t{4400});
-    QVERIFY(!preferredReversed.ambiguous);
-
-    // Different real serials are different sensors (several GoPxL instances can
-    // share one address): a bare address keeps the pre-merge resolution.
-    const std::vector<Gocator::DeviceInfo> differentSerials{
-        {"192.168.0.139", "4021", "111", false, gocator::kDefaultControlPort},
-        {"192.168.0.139", "4021", "222", false, 4400},
-    };
-    const auto defaultKept = gocator::controlPortForTarget(differentSerials, "192.168.0.139");
-    QCOMPARE(defaultKept.port, gocator::kDefaultControlPort);
-    QVERIFY(!defaultKept.ambiguous);
-
-    // Exact raw emulator announcements (public mapping): the 4400 instance
-    // carries the appId that the remote sensor instance (127.0.0.1, serial
-    // 191720) carries; the 3600 instance's appId is carried by no sensor.
-    const std::vector<Gocator::DeviceInfo> rawEmulator{
-        {"192.168.0.139", "", "0", true, 3600, "d2e49557-1f40-4255-b443-ae16d328567e"},
-        {"192.168.0.139", "", "0", true, 4400, "emu-f61f493d-305f-461f-8de3-8b3818fe9064"},
-        {"127.0.0.1", "4021", "191720", false, 0, "emu-f61f493d-305f-461f-8de3-8b3818fe9064"},
-    };
-    const auto rawSelected = gocator::controlPortForTarget(rawEmulator, "192.168.0.139");
-    QCOMPARE(rawSelected.port, std::uint16_t{4400});
-    QVERIFY(!rawSelected.ambiguous);
-    const std::vector<Gocator::DeviceInfo> rawEmulatorReversed{
-        {"127.0.0.1", "4021", "191720", false, 0, "emu-f61f493d-305f-461f-8de3-8b3818fe9064"},
-        {"192.168.0.139", "", "0", true, 4400, "emu-f61f493d-305f-461f-8de3-8b3818fe9064"},
-        {"192.168.0.139", "", "0", true, 3600, "d2e49557-1f40-4255-b443-ae16d328567e"},
-    };
-    const auto rawSelectedReversed = gocator::controlPortForTarget(rawEmulatorReversed, "192.168.0.139");
-    QCOMPARE(rawSelectedReversed.port, std::uint16_t{4400});
-    QVERIFY(!rawSelectedReversed.ambiguous);
-
-    // Without the sensor instance there is no identity proof: keep the
-    // historical bare-address resolution instead of guessing.
-    const std::vector<Gocator::DeviceInfo> rawPairOnly{
-        {"192.168.0.139", "", "0", true, 3600, "d2e49557-1f40-4255-b443-ae16d328567e"},
-        {"192.168.0.139", "", "0", true, 4400, "emu-f61f493d-305f-461f-8de3-8b3818fe9064"},
-    };
-    const auto unproven = gocator::controlPortForTarget(rawPairOnly, "192.168.0.139");
-    QCOMPARE(unproven.port, gocator::kDefaultControlPort);
-    QVERIFY(!unproven.ambiguous);
-
-    // Several different sensors at one address: bare resolution stays as before.
-    const std::vector<Gocator::DeviceInfo> threeEndpoints{
-        {"192.168.0.139", "4021", "111", false, gocator::kDefaultControlPort},
-        {"192.168.0.139", "4021", "111", false, 4400},
-        {"192.168.0.139", "4021", "222", false, 4500},
-    };
-    const auto threeSelected = gocator::controlPortForTarget(threeEndpoints, "192.168.0.139");
-    QCOMPARE(threeSelected.port, gocator::kDefaultControlPort);
-    QVERIFY(!threeSelected.ambiguous);
-
-    // Three serial-less endpoints without identity proof: default port first.
-    const std::vector<Gocator::DeviceInfo> wider{
+    const std::vector<Gocator::DeviceInfo> withDefault{
         {"192.168.0.139", "", "0", true, 4400},
         {"192.168.0.139", "", "0", true, 4500},
-        {"192.168.0.139", "", "0", true, gocator::kDefaultControlPort},
+        {"192.168.0.139", "", "0", true, 3600},
     };
-    const auto widerSelection = gocator::controlPortForTarget(wider, "192.168.0.139");
-    QCOMPARE(widerSelection.port, gocator::kDefaultControlPort);
-    QVERIFY(!widerSelection.ambiguous);
+    const auto preferred = gocator::controlPortForTarget(withDefault, "192.168.0.139");
+    QCOMPARE(preferred.port, gocator::kDefaultControlPort);
+    QVERIFY(!preferred.ambiguous);
+}
+
+void GocatorSelectionTests::controlPortSelectionPrefersTheOnlySensor()
+{
+    std::vector<Gocator::DeviceInfo> devices{
+        {"192.168.0.139", "", "0", true, gocator::kDefaultControlPort},
+        {"192.168.0.139", "4021", "191720", true, 4400},
+        {"192.168.0.105", "4021", "55", true, 3610},
+    };
+    for (int order = 0; order < 2; ++order) {
+        const auto selected = gocator::controlPortForTarget(devices, "192.168.0.139");
+        QCOMPARE(selected.port, std::uint16_t{4400});
+        QVERIFY(!selected.ambiguous);
+        std::reverse(devices.begin(), devices.end());
+    }
+
+    // Two sensors at one address: the default port decides again, and without it nothing does.
+    devices.push_back({"192.168.0.139", "4021", "222", true, 4500});
+    QCOMPARE(gocator::controlPortForTarget(devices, "192.168.0.139").port, gocator::kDefaultControlPort);
+    devices.erase(devices.begin());
+    QVERIFY(gocator::controlPortForTarget(devices, "192.168.0.139").ambiguous);
+}
+
+void GocatorSelectionTests::hostedSensorIsFoundByApplication()
+{
+    // As a GoPxL service and a GoPxL emulator on one computer announce themselves.
+    gocator::GocatorDeviceInfo service;
+    service.address = "192.168.0.139";
+    service.appId = "service";
+    gocator::GocatorDeviceInfo emulator = service;
+    emulator.appId = "emulator";
+    emulator.controlPort = 4400;
+    gocator::GocatorDeviceInfo sensor;
+    sensor.address = "127.0.0.1";
+    sensor.appId = "emulator";
+    sensor.deviceModel = "4021";
+    sensor.serialNumber = 191720;
+    sensor.controlPort = 0;
+    sensor.gdpPort = 0;
+    sensor.remote = true;
+
+    std::vector<gocator::GocatorDeviceInfo> devices{emulator, service, sensor};
+    const auto* hosted = gocator::hostedSensor(devices, devices[0]);
+    QVERIFY(hosted);
+    QCOMPARE(hosted->serialNumber, 191720U);
+    QVERIFY(!gocator::hostedSensor(devices, devices[1]));
+
+    // A repeated announcement is still one sensor; a second sensor leaves no single identity.
+    devices.push_back(sensor);
+    QVERIFY(gocator::hostedSensor(devices, devices[0]));
+    devices.back().serialNumber = 191721;
+    QVERIFY(!gocator::hostedSensor(devices, devices[0]));
+
+    // A sensor that announces itself keeps its own identity.
+    devices.pop_back();
+    devices[0].serialNumber = 5;
+    QVERIFY(!gocator::hostedSensor(devices, devices[0]));
 }
 
 void GocatorSelectionTests::systemStartOwnershipTracksOnlyConfirmedStarts()

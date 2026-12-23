@@ -37,6 +37,17 @@ struct GocatorDeviceInfo
     bool canConnectLocally() const;
 };
 
+/**
+ * @brief Finds the sensor that a GoPxL instance hosts.
+ *
+ * A GoPxL application announces itself without a model or serial number. Its sensor is
+ * announced separately as a remote entry that has no ports and carries the application's appId.
+ * @return The sensor entry in @p devices; null when @p instance has its own serial number, or when
+ *         none or several sensors belong to it.
+ */
+const GocatorDeviceInfo* hostedSensor(
+    const std::vector<GocatorDeviceInfo>& devices, const GocatorDeviceInfo& instance);
+
 class GocatorDiscovery
 {
 public:

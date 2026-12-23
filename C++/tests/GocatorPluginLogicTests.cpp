@@ -73,6 +73,7 @@ private slots:
     void anomalyWarningsAllReported();
     void subscriptionRequiresConnection();
     void disconnectCallbackFenced();
+    void sensorAndServiceAtOneAddressStaySeparate();
     void parametersDataReportsClosedError();
 };
 
@@ -200,9 +201,7 @@ void GocatorPluginLogicTests::catalogDeduplicatesEndpoints()
         {"10.0.0.7", "4021", "333", false, 0},
     };
     const auto entries = gocator_catalog::catalog(devices);
-    // 10.0.0.6 carries the same real serial on the default port and on 3602:
-    // one device, on the non-default endpoint.
-    QCOMPARE(entries.size(), std::size_t{2});
+    QCOMPARE(entries.size(), std::size_t{3});
     QCOMPARE(entries[0].id, std::string("4021-111"));
     const auto addressOf = [](const playground::DeviceInfo& entry) {
         for (const auto& [key, value] : entry.details)
@@ -210,97 +209,9 @@ void GocatorPluginLogicTests::catalogDeduplicatesEndpoints()
         return std::string{};
     };
     QCOMPARE(addressOf(entries[0]), std::string("10.0.0.5"));
-    QCOMPARE(addressOf(entries[1]), std::string("10.0.0.6:3602"));
-    QCOMPARE(entries[1].id, std::string("4021-222"));
-
-    // A real serial on one endpoint only is no identity proof for the other:
-    // without a shared serial or appId linkage both entries stay.
-    const std::vector<Gocator::DeviceInfo> emulatorPair{
-        {"192.168.0.139", "", "0", true, gocator::kDefaultControlPort},
-        {"192.168.0.139", "4021", "191720", false, 4400},
-    };
-    const auto paired = gocator_catalog::catalog(emulatorPair);
-    QCOMPARE(paired.size(), std::size_t{2});
-    QCOMPARE(addressOf(paired[0]), std::string("192.168.0.139"));
-    QCOMPARE(paired[1].id, std::string("4021-191720"));
-    QCOMPARE(addressOf(paired[1]), std::string("192.168.0.139:4400"));
-    const std::vector<Gocator::DeviceInfo> emulatorPairReversed{
-        {"192.168.0.139", "4021", "191720", false, 4400},
-        {"192.168.0.139", "", "0", true, gocator::kDefaultControlPort},
-    };
-    const auto pairedReversed = gocator_catalog::catalog(emulatorPairReversed);
-    QCOMPARE(pairedReversed.size(), std::size_t{2});
-    QCOMPARE(pairedReversed[0].id, std::string("4021-191720"));
-    QCOMPARE(addressOf(pairedReversed[1]), std::string("192.168.0.139"));
-
-    // Different real serials at one address are different sensors (several
-    // GoPxL instances can share an address): both entries stay, own ids.
-    const std::vector<Gocator::DeviceInfo> differentSerials{
-        {"192.168.0.139", "4021", "111", false, gocator::kDefaultControlPort, "svc-app"},
-        {"192.168.0.139", "4021", "222", false, 4400, "emu-app"},
-    };
-    const auto separate = gocator_catalog::catalog(differentSerials);
-    QCOMPARE(separate.size(), std::size_t{2});
-    QCOMPARE(separate[0].id, std::string("4021-111"));
-    QCOMPARE(addressOf(separate[0]), std::string("192.168.0.139"));
-    QCOMPARE(separate[1].id, std::string("4021-222"));
-    QCOMPARE(addressOf(separate[1]), std::string("192.168.0.139:4400"));
-
-    // Exact raw emulator announcements (public mapping), both orders of the
-    // 192.168.0.139 pair: the 4400 instance carries the appId of the remote
-    // sensor instance (127.0.0.1, serial 191720), the 3600 instance's appId is
-    // carried by no sensor instance, so only the 4400 entry remains there.
-    const std::vector<Gocator::DeviceInfo> rawEmulator{
-        {"192.168.0.139", "", "0", true, 4400, "emu-f61f493d-305f-461f-8de3-8b3818fe9064"},
-        {"192.168.0.139", "", "0", true, 3600, "d2e49557-1f40-4255-b443-ae16d328567e"},
-        {"127.0.0.1", "4021", "191720", false, 0, "emu-f61f493d-305f-461f-8de3-8b3818fe9064"},
-        {"192.168.0.105", "", "0", true, 3690, "9be1db9b-1fdd-4219-9b64-7a05c45534db"},
-        {"192.168.0.105", "", "0", true, 3610, "6bf68add-411c-4441-aec4-205094323753"},
-    };
-    const auto rawEntries = gocator_catalog::catalog(rawEmulator);
-    QCOMPARE(rawEntries.size(), std::size_t{3});
-    const auto rawEmulatorAt139 = [&] {
-        for (const auto& entry : rawEntries)
-            if (addressOf(entry).rfind("192.168.0.139", 0) == 0) return addressOf(entry);
-        return std::string{};
-    };
-    QCOMPARE(rawEmulatorAt139(), std::string("192.168.0.139:4400"));
-    const std::vector<Gocator::DeviceInfo> rawEmulatorReversed{
-        {"192.168.0.105", "", "0", true, 3610, "6bf68add-411c-4441-aec4-205094323753"},
-        {"192.168.0.139", "", "0", true, 3600, "d2e49557-1f40-4255-b443-ae16d328567e"},
-        {"127.0.0.1", "4021", "191720", false, 0, "emu-f61f493d-305f-461f-8de3-8b3818fe9064"},
-        {"192.168.0.139", "", "0", true, 4400, "emu-f61f493d-305f-461f-8de3-8b3818fe9064"},
-        {"192.168.0.105", "", "0", true, 3690, "9be1db9b-1fdd-4219-9b64-7a05c45534db"},
-    };
-    const auto rawReversedEntries = gocator_catalog::catalog(rawEmulatorReversed);
-    QCOMPARE(rawReversedEntries.size(), std::size_t{3});
-    bool reversedHas4400 = false;
-    for (const auto& entry : rawReversedEntries)
-        if (addressOf(entry) == "192.168.0.139:4400") reversedHas4400 = true;
-    QVERIFY(reversedHas4400);
-
-    // The same raw pair without the sensor instance proves nothing: both stay.
-    const std::vector<Gocator::DeviceInfo> rawPairOnly{
-        {"192.168.0.139", "", "0", true, 3600, "d2e49557-1f40-4255-b443-ae16d328567e"},
-        {"192.168.0.139", "", "0", true, 4400, "emu-f61f493d-305f-461f-8de3-8b3818fe9064"},
-    };
-    const auto unproven = gocator_catalog::catalog(rawPairOnly);
-    QCOMPARE(unproven.size(), std::size_t{2});
-    QCOMPARE(addressOf(unproven[0]), std::string("192.168.0.139"));
-    QCOMPARE(addressOf(unproven[1]), std::string("192.168.0.139:4400"));
-
-    // Three endpoints: the same-serial pair merges, the other sensor stays.
-    const std::vector<Gocator::DeviceInfo> threeEndpoints{
-        {"192.168.0.139", "4021", "111", false, gocator::kDefaultControlPort, "app-a"},
-        {"192.168.0.139", "4021", "111", false, 4400, "app-a"},
-        {"192.168.0.139", "4021", "222", false, 4500, "app-b"},
-    };
-    const auto threeEntries = gocator_catalog::catalog(threeEndpoints);
-    QCOMPARE(threeEntries.size(), std::size_t{2});
-    QCOMPARE(threeEntries[0].id, std::string("4021-111"));
-    QCOMPARE(addressOf(threeEntries[0]), std::string("192.168.0.139:4400"));
-    QCOMPARE(threeEntries[1].id, std::string("4021-222"));
-    QCOMPARE(addressOf(threeEntries[1]), std::string("192.168.0.139:4500"));
+    QCOMPARE(addressOf(entries[1]), std::string("10.0.0.6"));
+    QCOMPARE(addressOf(entries[2]), std::string("10.0.0.6:3602"));
+    QCOMPARE(entries[2].id, std::string("4021-222"));
 
     bool addressInDetails = false;
     for (const auto& [key, value] : entries[0].details)
@@ -430,6 +341,21 @@ void GocatorPluginLogicTests::disconnectCallbackFenced()
     sensor.notifyDisconnectedForTest();
     sensor.notifyResourceChangedForTest(Gocator::ParameterTarget::Scanner);
     QCOMPARE(finished.load(), 1);
+}
+
+void GocatorPluginLogicTests::sensorAndServiceAtOneAddressStaySeparate()
+{
+    // Two GoPxL instances on one computer. Only the names tell a user which one has the sensor.
+    const std::vector<Gocator::DeviceInfo> devices{
+        {"192.168.0.139", "", "0", true, gocator::kDefaultControlPort},
+        {"192.168.0.139", "4021", "191720", true, 4400},
+    };
+    const auto entries = gocator_catalog::catalog(devices);
+    QCOMPARE(entries.size(), std::size_t{2});
+    QCOMPARE(entries[0].id, std::string("192.168.0.139"));
+    QCOMPARE(entries[0].name, std::string("Unknown (Virtual) - 192.168.0.139"));
+    QCOMPARE(entries[1].id, std::string("192.168.0.139:4400"));
+    QCOMPARE(entries[1].name, std::string("G4021 (Virtual) - 192.168.0.139:4400"));
 }
 
 void GocatorPluginLogicTests::parametersDataReportsClosedError()

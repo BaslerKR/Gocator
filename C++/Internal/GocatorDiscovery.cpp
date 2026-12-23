@@ -64,6 +64,20 @@ bool GocatorDeviceInfo::canConnectLocally() const
         && controlPort != 0U && gdpPort != 0U;
 }
 
+const GocatorDeviceInfo* hostedSensor(
+    const std::vector<GocatorDeviceInfo>& devices, const GocatorDeviceInfo& instance)
+{
+    if (instance.serialNumber != 0U || instance.appId.empty()) return nullptr;
+    const GocatorDeviceInfo* sensor = nullptr;
+    for (const GocatorDeviceInfo& device : devices)
+    {
+        if (!device.remote || device.serialNumber == 0U || device.appId != instance.appId) continue;
+        if (sensor && sensor->serialNumber != device.serialNumber) return nullptr;
+        sensor = &device;
+    }
+    return sensor;
+}
+
 std::vector<GocatorDeviceInfo> GocatorDiscovery::discover(const GocatorDiscoveryOptions& options) const
 {
     GocatorSdkRuntime::ensureInitialized();
