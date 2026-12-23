@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Add standalone core GitHub Actions validation across Linux, Windows and macOS (`core-validation.yml` and `.github/scripts/check_core.py`) covering the core CTest roster against the bundled GoPxL SDK.
+
 - Publish immutable capture metadata and the matching package-scoped frame field dictionary on each Gocator `DeviceFrame`: stamp frame index and timestamp use the standard fields, while the GDP dataset identifier and controller delivery sequence use distinct vendor fields so neither is reported as a sensor frame ID or timestamp. `gocator.deliverySequence` is the dataset callback delivery index and still advances across a skipped dataset, while `DeviceFrame.frameSeq` counts only published frames.
 
 - Implement optional read-only `IDeviceParameterQuery/1.0` on the Gocator controller: exact live connection and case-sensitive scope/name filters over System, Scanner and Sensor observations, bounded 128-descriptor pages with read-only failures, coherent non-wrapping inventory revision covering removed/added/reordered exact targets and reconnect (schema-only descriptor changes with unchanged values advance only the leaf revision) and failing closed on exhaustion, staged selected observations committed only after every selected scope reads (a later scope failure discards earlier reads instead of committing them under the previous revision), scoped resource observation without public-inventory fallback, and no selector or acquisition side effects.
