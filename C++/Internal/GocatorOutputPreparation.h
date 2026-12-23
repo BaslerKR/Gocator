@@ -3,9 +3,24 @@
 #include "Gocator.h"
 
 #include <exception>
+#include <stdexcept>
 #include <utility>
 
 namespace gocator {
+
+/** @brief Read scanner state before any output mutation; never infer Profile if the read fails. */
+template<class ReadMode>
+[[nodiscard]] std::string readLiveOutputSource(const std::string& engineId, ReadMode&& readMode)
+{
+    const int mode = std::forward<ReadMode>(readMode)();
+    if (mode != 2 && mode != 3)
+        throw std::runtime_error("Gocator live output requires Profile or Surface scan mode.");
+    const bool surface = mode == 3;
+    const bool confocal = engineId == "LMIConfocalLineProfiler";
+    return "scan:" + engineId + ":scanner-0:" + (surface
+        ? (confocal ? "topUniformSurfaceLayer0" : "topUniformSurface")
+        : (confocal ? "topUniformProfileLayer0" : "topUniformProfile"));
+}
 
 /** @brief Runs the production output setup sequence, preserving its tolerated removal failure. */
 template<class Prepare, class Enable, class Remove, class Register, class Report>

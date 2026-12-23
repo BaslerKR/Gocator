@@ -89,19 +89,6 @@ constexpr const char* EXPOSURE_PARAMETER_PATH = "/parameters/exposureSettings/si
     throw std::runtime_error("no local Gocator/GoPxL instance discovered");
 }
 
-[[nodiscard]] std::string profileSourceForEngine(const std::string& engineId, Gocator::ScanMode mode)
-{
-    if (mode == Gocator::ScanMode::SurfaceMode)
-    {
-        return (engineId == "LMIConfocalLineProfiler")
-            ? "scan:" + engineId + ":scanner-0:topUniformSurfaceLayer0"
-            : "scan:" + engineId + ":scanner-0:topUniformSurface";
-    }
-
-    return (engineId == "LMIConfocalLineProfiler")
-        ? "scan:" + engineId + ":scanner-0:topUniformProfileLayer0"
-        : "scan:" + engineId + ":scanner-0:topUniformProfile";
-}
 
 } // namespace
 
@@ -359,7 +346,6 @@ struct Gocator::Impl
         std::string sourceId;
         bool replaySource = false;
         try {
-            ScanMode mode = ScanMode::ProfileMode;
             const auto detectedEngine = gocator::detectEngineId(
                 [&](const std::string& path) { return resources->read(path); });
             if (detectedEngine.failed)
@@ -367,16 +353,9 @@ struct Gocator::Impl
             if (detectedEngine.engineId) {
                 engineId = *detectedEngine.engineId;
                 const std::string scannerPath = "/scan/engines/" + engineId + "/scanners/scanner-0";
-                try {
-                    const auto scannerData = resources->data(scannerPath);
-                    try {
-                        if (scannerData.At("/parameters/scanModeSettings/scanMode").Get<int>() == 3)
-                            mode = ScanMode::SurfaceMode;
-                    } catch (...) {
-                    }
-                } catch (...) {
-                }
-                sourceId = profileSourceForEngine(engineId, mode);
+                sourceId = gocator::readLiveOutputSource(engineId, [&] {
+                    return resources->data(scannerPath).At(SCAN_MODE_PARAMETER_PATH).Get<int>();
+                });
             } else {
                 const auto sources = gocator::replayDataSources(
                     [&](const std::string& path) { return resources->read(path); });

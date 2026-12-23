@@ -10,6 +10,9 @@ private slots:
     void stageFailuresAndContinuation_data();
     void stageFailuresAndContinuation();
     void removeFailureIsTolerated();
+    void liveSourceUsesObservedMode();
+    void unusableScanModeCannotReachOutputMutation_data();
+    void unusableScanModeCannotReachOutputMutation();
 };
 
 void GocatorOutputPreparationTests::stageFailuresAndContinuation_data()
@@ -52,6 +55,50 @@ void GocatorOutputPreparationTests::removeFailureIsTolerated()
         [&] { registered = true; }, [&](auto) { ++observed; });
     QVERIFY(registered);
     QCOMPARE(observed, 0);
+}
+
+void GocatorOutputPreparationTests::liveSourceUsesObservedMode()
+{
+    QCOMPARE(gocator::readLiveOutputSource("engine", [] { return 2; }),
+        std::string("scan:engine:scanner-0:topUniformProfile"));
+    QCOMPARE(gocator::readLiveOutputSource("engine", [] { return 3; }),
+        std::string("scan:engine:scanner-0:topUniformSurface"));
+    QCOMPARE(gocator::readLiveOutputSource("LMIConfocalLineProfiler", [] { return 2; }),
+        std::string("scan:LMIConfocalLineProfiler:scanner-0:topUniformProfileLayer0"));
+    QCOMPARE(gocator::readLiveOutputSource("LMIConfocalLineProfiler", [] { return 3; }),
+        std::string("scan:LMIConfocalLineProfiler:scanner-0:topUniformSurfaceLayer0"));
+}
+
+void GocatorOutputPreparationTests::unusableScanModeCannotReachOutputMutation_data()
+{
+    QTest::addColumn<int>("mode");
+    QTest::newRow("read-failure") << -1;
+    QTest::newRow("unsupported-mode") << 1;
+    QTest::newRow("unknown-mode") << 99;
+}
+
+void GocatorOutputPreparationTests::unusableScanModeCannotReachOutputMutation()
+{
+    QFETCH(int, mode);
+    int reads = 0;
+    QStringList mutations;
+    std::vector<gocator::OutputPreparationFailure> observations;
+    const auto prepare = [&] {
+        (void)gocator::readLiveOutputSource("engine", [&]() -> int {
+            ++reads;
+            if (mode < 0) throw std::runtime_error("scanMode unavailable");
+            return mode;
+        });
+    };
+    gocator::prepareOutput(prepare,
+        [&] { mutations.append("enable"); },
+        [&] { mutations.append("remove"); },
+        [&] { mutations.append("register"); },
+        [&](auto stage) { observations.push_back(stage); });
+    QCOMPARE(reads, 1);
+    QVERIFY(mutations.empty());
+    QCOMPARE(observations.size(), std::size_t{1});
+    QCOMPARE(observations.front(), gocator::OutputPreparationFailure::Preparation);
 }
 
 QTEST_APPLESS_MAIN(GocatorOutputPreparationTests)
