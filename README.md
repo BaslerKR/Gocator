@@ -58,9 +58,23 @@ if (!devices.empty()) {
 
 Grab callbacks run on the module's receive path. Keep callbacks bounded and dispatch connection or acquisition commands to another thread so the receive path can finish before Stop or Disconnect drains it. Avoid synchronous logging or GUI access there. `grab()` returns whether reception started, including finite grabs that finish before the caller observes the grabbing state. Disconnect settles the local connection and GDP state before publishing status changes. If device Stop fails, `close(true)` reports that failure after disconnecting. A timed-out Stop is never resent during teardown. Frame delivery snapshots an immutable atomically replaced `FrameConsumer` slot at the delivery point, so clearing or replacing the consumer does not destroy captures retained by an invocation already in flight; only installation allocates.
 
-Each delivered `GraphicsFrame` carries its capture facts in the frame itself: `metadata.frameId` is the stamp frame index (falling back to the primary message dataset id), every resource capture time is the raw stamp timestamp in its native tick unit (`GraphicsClock::Device`, ticks only), and the frame attribute `gocator.datasetId` holds the primary message dataset identifier. `metadata.sourceName` and `metadata.frameIndex` stay unset; the SDK fills both at delivery. Stamp facts are present only when the dataset contains a stamp message; absent values stay unset and valid zero values are retained. A dataset identifier is never reported as the sensor frame ID or timestamp, and host time is never substituted.
+Each delivered `GraphicsFrame` carries its identity in the frame metadata and its capture information on every image and range. `metadata.frameId` is the stamp frame index (falling back to the primary message dataset id) and the frame attribute `gocator.datasetId` holds the primary message dataset identifier. `metadata.sourceName` and `metadata.frameIndex` stay unset; the SDK fills both at delivery. A dataset identifier is never reported as the sensor frame ID or timestamp, and host time is never substituted.
+
+| Capture information | Source |
+| --- | --- |
+| `time` | Stamp timestamp on `GraphicsClock::Device`. The GoPxL SDK headers state no unit for it, so `ticksPerSecond` is 0 and the ticks only give an order. |
+| `ExposureTime` (us) | `Exposure()` of the image, profile or surface message, which the headers give in nanoseconds. Absent when the message reports zero. |
+| `EncoderValue` | `Encoder()` of the stamp. |
+| `camera.vendor` | `LMI Technologies`. |
+| `camera.model`, `camera.serialNumber` | The only entry of `/scan/visibleSensors/`, read once when a capture starts. Empty when none or several sensors are visible, because nothing says which of several produces the data. A serial number of `0` is left empty. |
+
+Stamp values are present only when the dataset contains a stamp message; absent values stay unset and valid zero values are retained.
 
 Parameter schema, data, and write methods perform synchronous REST requests. A GUI or latency-sensitive consumer must move those calls off its event thread and define its own timeout and cancellation behavior.
+
+## Messages
+
+The module writes nothing to the console. `Gocator::setLog()` receives, for all instances, the messages that no call returns or throws: failures of callbacks, subscriptions, automatic stops and discovery exclusions, plus the notices that a capture attaches to a running system or takes a replay source. Without a receiver they are dropped. The device plugin routes them to the Playground log.
 
 ## SDK coverage and control semantics
 

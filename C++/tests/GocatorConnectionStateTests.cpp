@@ -83,6 +83,7 @@ private slots:
     void listeningLocalPortPasses();
     void invalidAddressFailsImmediately();
     void connectToSilentAddressDoesNotHang();
+    void onlyUnreturnedFailuresReachTheLog();
 };
 
 void GocatorConnectionStateTests::confirmedStartAndAlreadyRunning()
@@ -219,6 +220,8 @@ void GocatorConnectionStateTests::receiveCallbackControlReturns()
         QString nestedControlError;
         bool otherStopped = false;
         bool externalStopEntered = false;
+        // The parent reads the child's output, the refusal of close() included.
+        Gocator::setLog([](const std::string& message, bool) { std::fprintf(stderr, "%s\n", message.c_str()); });
         Gocator gocator;
         Gocator other;
         std::future<void> externalStop;
@@ -424,6 +427,36 @@ void GocatorConnectionStateTests::connectToSilentAddressDoesNotHang()
     const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now() - start).count();
     QVERIFY(elapsed < 15);
+}
+
+void GocatorConnectionStateTests::onlyUnreturnedFailuresReachTheLog()
+{
+    std::vector<std::pair<std::string, bool>> messages;
+    Gocator::setLog([&](const std::string& message, const bool warning) {
+        messages.emplace_back(message, warning);
+    });
+    {
+        Gocator sensor;
+        // These refusals come back to the caller, so the log stays quiet.
+        std::string error;
+        QVERIFY(!sensor.open("not-an-address", &error));
+        QVERIFY(!error.empty());
+        QVERIFY(!sensor.grab());
+        const auto written = sensor.setExposureUs(100);
+        QVERIFY(!written.applied && !written.error.empty());
+        QVERIFY(messages.empty());
+
+        // Nobody receives what a status callback throws.
+        sensor.registerStatusCallback([](Gocator::Status, bool) { throw std::runtime_error("observer"); });
+        QVERIFY(sensor.tryBeginControl());
+        sensor.endControl();
+    }
+    Gocator::setLog({});
+    QCOMPARE(messages.size(), std::size_t{2});
+    QVERIFY(messages.front().second);
+    QVERIFY(messages.front().first.find("observer") != std::string::npos);
+    Gocator::syslog("dropped without a receiver", true);
+    QCOMPARE(messages.size(), std::size_t{2});
 }
 
 QTEST_GUILESS_MAIN(GocatorConnectionStateTests)

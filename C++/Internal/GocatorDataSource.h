@@ -3,6 +3,8 @@
 #include <GoPxLSdk/GoGdpMsg/GoGdpMsgDef.h>
 #include <GoPxLSdk/GoJson.h>
 
+#include "GocatorTypes.h"
+
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -38,6 +40,31 @@ template<class Read>
         return {engineId, false};
     } catch (...) {
         return {std::nullopt, true};
+    }
+}
+
+/**
+ * Model and serial number of the only visible sensor. Nothing says which of several visible
+ * sensors produces the data, so then both stay empty, as they do after a failed read.
+ */
+template<class Read>
+[[nodiscard]] SensorIdentity readSensorIdentity(Read&& read)
+{
+    try {
+        const auto response = read("/scan/visibleSensors/");
+        if (!response.IsArray("/sensors")) return {};
+        const auto sensors = response.At("/sensors");
+        if (sensors.Size() != 1U) return {};
+        const auto sensor = sensors.At("/0");
+        SensorIdentity identity;
+        if (sensor.IsString("/model")) identity.model = sensor.At("/model").template Get<std::string>();
+        if (sensor.IsString("/serialNumber")) {
+            identity.serialNumber = sensor.At("/serialNumber").template Get<std::string>();
+            if (identity.serialNumber == "0") identity.serialNumber.clear(); // A virtual sensor has none.
+        }
+        return identity;
+    } catch (...) {
+        return {};
     }
 }
 

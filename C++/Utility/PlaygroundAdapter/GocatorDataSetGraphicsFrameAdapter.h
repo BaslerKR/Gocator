@@ -10,6 +10,8 @@
  * written into the caller's builder exactly once.
  */
 
+#include "GocatorTypes.h"
+
 #include <GraphicsEngine/GraphicsFrame.h>
 
 #include <array>
@@ -118,10 +120,13 @@ public:
     /**
      * Fits every image and range part of @p dataSet into @p builder and writes the samples.
      * Anomalies and capture facts are cleared first, then filled from this dataset. The caller
-     * publishes the builder and delivers the result, also when it is an error.
+     * publishes the builder and delivers the result, also when it is an error. Every resource
+     * gets its capture information: @p sensor, the exposure time of its message, and the
+     * timestamp and encoder value of the stamp.
      */
     [[nodiscard]] Conversion fillFrame(const GoPxLSdk::GoDataSet& dataSet,
                                        GraphicsFrameBuilder& builder,
                                        GocatorFrameAnomalies* anomalies = nullptr,
-                                       GocatorFrameCaptureFacts* facts = nullptr) const;
+                                       GocatorFrameCaptureFacts* facts = nullptr,
+                                       const gocator::SensorIdentity& sensor = {}) const;
 };

@@ -32,6 +32,7 @@ private slots:
     void controlPortSelectionPrefersTheOnlySensor();
     void addressWithoutPortNeedsSearchUntilItsSensorIsKnown();
     void hostedSensorIsFoundByApplication();
+    void sensorIdentityNeedsOneVisibleSensor();
     void systemStartOwnershipTracksOnlyConfirmedStarts();
     void discoveryEligibilityRequiresUsablePorts();
 };
@@ -53,6 +54,31 @@ void GocatorSelectionTests::dataSourceIdFromLink()
     QFETCH(QString, link);
     QFETCH(QString, id);
     QCOMPARE(QString::fromStdString(gocator::dataSourceIdFromLink(link.toStdString())), id);
+}
+
+void GocatorSelectionTests::sensorIdentityNeedsOneVisibleSensor()
+{
+    const auto identity = [](const char* response) {
+        return gocator::readSensorIdentity(
+            [response](const std::string&) { return GoPxLSdk::GoJson(response); });
+    };
+    const auto one = identity(R"({"sensors":[{"model":"Gocator 2440","serialNumber":"191720"}]})");
+    QCOMPARE(one.model, std::string("Gocator 2440"));
+    QCOMPARE(one.serialNumber, std::string("191720"));
+
+    const auto virtualSensor = identity(R"({"sensors":[{"model":"Gocator 4021","serialNumber":"0"}]})");
+    QCOMPARE(virtualSensor.model, std::string("Gocator 4021"));
+    QVERIFY(virtualSensor.serialNumber.empty());
+
+    const auto several = identity(R"({"sensors":[{"model":"A","serialNumber":"1"},)"
+                                  R"({"model":"B","serialNumber":"2"}]})");
+    QVERIFY(several.model.empty() && several.serialNumber.empty());
+    QVERIFY(identity(R"({"sensors":[]})").model.empty());
+    QVERIFY(identity(R"({})").model.empty());
+
+    const auto timeout = gocator::readSensorIdentity(
+        [](const std::string&) -> GoPxLSdk::GoJson { throw std::runtime_error("timeout"); });
+    QVERIFY(timeout.model.empty() && timeout.serialNumber.empty());
 }
 
 void GocatorSelectionTests::engineDetectionDistinguishesEmptyAndFailure()

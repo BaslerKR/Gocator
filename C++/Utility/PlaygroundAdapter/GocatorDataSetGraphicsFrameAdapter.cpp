@@ -6,9 +6,11 @@
 #include <GoPxLSdk/GoGdpMsg/GoGdpImage.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpMsgDef.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpPixelFormat.h>
+#include <GoPxLSdk/GoGdpMsg/GoGdpProfileBase.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpProfilePointCloud.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpProfileUniform.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpStamp.h>
+#include <GoPxLSdk/GoGdpMsg/GoGdpSurfaceBase.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpSurfacePointCloud.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpSurfaceUniform.h>
 #include <kApi/Data/kArray1.h>
@@ -35,6 +37,7 @@ struct StampInfo
 {
     std::uint64_t frameIndex = 0;
     std::uint64_t timestampTicks = 0;
+    std::int64_t encoder = 0;
     bool valid = false;
 };
 
@@ -182,11 +185,47 @@ struct SourceBytes
         {
             const auto& stamp = static_cast<const GoPxLSdk::GoGdpStamp&>(msg);
             return {static_cast<std::uint64_t>(stamp.FrameIndex()),
-                static_cast<std::uint64_t>(stamp.Timestamp()), true};
+                static_cast<std::uint64_t>(stamp.Timestamp()),
+                static_cast<std::int64_t>(stamp.Encoder()), true};
         }
     }
 
     return {};
+}
+
+/** Exposure time of a message in nanoseconds; zero for a message that reports none. */
+[[nodiscard]] double exposureNanoseconds(const GoPxLSdk::GoGdpMsg& message)
+{
+    switch (message.Type())
+    {
+    case GoPxLSdk::MessageType::IMAGE:
+        return static_cast<const GoPxLSdk::GoGdpImage&>(message).Exposure();
+    case GoPxLSdk::MessageType::UNIFORM_SURFACE:
+    case GoPxLSdk::MessageType::SURFACE_POINT_CLOUD:
+        return static_cast<const GoPxLSdk::GoGdpSurfaceBase&>(message).Exposure();
+    case GoPxLSdk::MessageType::UNIFORM_PROFILE:
+    case GoPxLSdk::MessageType::PROFILE_POINT_CLOUD:
+        return static_cast<const GoPxLSdk::GoGdpProfileBase&>(message).Exposure();
+    default:
+        return 0.0;
+    }
+}
+
+void applyCapture(GraphicsCaptureInfo& capture, const GoPxLSdk::GoGdpMsg& message,
+                  const StampInfo& stamp, const gocator::SensorIdentity& sensor)
+{
+    if (stamp.valid)
+    {
+        // The SDK headers state no unit for the stamp timestamp, so the tick rate stays unknown.
+        capture.time = {stamp.timestampTicks, 0U, GraphicsClock::Device};
+        capture.attributes.setInteger(GraphicsAttributeName::EncoderValue, stamp.encoder);
+    }
+    capture.camera.vendor = "LMI Technologies";
+    capture.camera.model = sensor.model;
+    capture.camera.serialNumber = sensor.serialNumber;
+    const double exposure = exposureNanoseconds(message);
+    if (std::isfinite(exposure) && exposure > 0.0)
+        capture.attributes.setReal(GraphicsAttributeName::ExposureTime, exposure / 1000.0, "us");
 }
 
 [[nodiscard]] GraphicsImagePixelFormat graphicsPixelFormat(
@@ -1011,7 +1050,8 @@ struct PartName
 
 GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapter::fillFrame(
     const GoPxLSdk::GoDataSet& dataSet, GraphicsFrameBuilder& builder,
-    GocatorFrameAnomalies* anomalies, GocatorFrameCaptureFacts* facts) const
+    GocatorFrameAnomalies* anomalies, GocatorFrameCaptureFacts* facts,
+    const gocator::SensorIdentity& sensor) const
 {
     if (anomalies) *anomalies = {};
     if (facts) *facts = {};
@@ -1174,8 +1214,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         fields.intensityBits = fitted.intensityBits;
         fields.sensorType = fitted.sensorType;
         fields.frameId = fitted.frameId;
-        if (stamp.valid)
-            range.capture().time = {stamp.timestampTicks, 0U, GraphicsClock::Device};
+        applyCapture(range.capture(), *part->message, stamp, sensor);
         addedRanges[addedRangeCount++].emplace(AddedRange{&*part, range});
     }
 
@@ -1208,8 +1247,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
                 image->bitAlignment = layout.bitAlignment;
                 image->frameSequence = layout.frameSequence;
                 image.descriptor().registration = GraphicsImageRegistration::Unregistered;
-                if (stamp.valid)
-                    image.capture().time = {stamp.timestampTicks, 0U, GraphicsClock::Device};
+                applyCapture(image.capture(), *images[index]->message, stamp, sensor);
                 ++addedImages;
             }
         }

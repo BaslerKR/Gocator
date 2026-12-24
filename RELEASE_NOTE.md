@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Images and ranges now carry the exposure time of their message, the encoder value of the stamp, and the vendor, model and serial number of the sensor. The model and serial number stay empty when several sensors are visible. The timestamp unit remains unknown because the GoPxL SDK headers do not state it.
+
+- Messages that only reached the console now go to the Playground log, and progress notices are gone. Consumers of the core library receive them through `Gocator::setLog()`.
+
 - Port the Playground device plugin to Plugin SDK v1 (`sdk-v1` branch): one `playground_add_device_plugin()` package with the standard panel instead of the former controller/QML package. External setting changes now arrive by subscription and refresh the declared parameters (leaves that appear or vanish are redeclared; no polling, no stale cache), a lost connection ends the session through the GoSystem disconnect handler, typing an address or `address:port` connects directly, and a dataset that yields no frame fails Single at once with its reason. Device ids are model + serial with the address in the details. The repository now builds and tests standalone against an installed SDK, Qt and the bundled GoPxL SDK.
 
 - Find the sensor behind an address typed without a port even when no search ran before, instead of opening the GoPxL service on the default port of that computer. This also holds after a search listed that service: the id of a virtual or serial-less device always contains its port.

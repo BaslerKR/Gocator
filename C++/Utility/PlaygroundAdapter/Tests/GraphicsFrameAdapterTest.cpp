@@ -284,6 +284,18 @@ public:
         message.timestamp = timestamp;
     }
 
+    static void setStampEncoder(GoPxLSdk::GoGdpStamp& message, const k64s encoder)
+    {
+        message.encoder = encoder;
+    }
+
+    /** Images, surfaces and profiles report their exposure time in nanoseconds. */
+    template <typename Message>
+    static void setExposure(Message& message, const k32f nanoseconds)
+    {
+        message.exposure = nanoseconds;
+    }
+
     static void setImage(GoPxLSdk::GoGdpImage& message,
                          const k32u width,
                          const k32u height,
@@ -1582,6 +1594,71 @@ int main()
             empty, localSource, rejection, nullptr, nullptr, nullptr, &facts).has_value());
         assert(!facts.stampFrameIndex && !facts.stampTimestampTicks);
         assert(!facts.hasDatasetId);
+    }
+
+    // Images and ranges carry the capture information of their own message: the sensor that was
+    // read before the capture, the exposure time of the message and the stamp of the dataset.
+    {
+        const gocator::SensorIdentity sensor{"Gocator 2440", "191720"};
+        const auto capture = [&](const GoPxLSdk::GoDataSet& dataSet) {
+            GraphicsFrameBuilder builder(localSource);
+            assert(adapter.fillFrame(dataSet, builder, nullptr, nullptr, sensor).hasParts);
+            auto published = builder.publish();
+            assert(published);
+            return std::move(published).value();
+        };
+        const auto exposureOf = [](const GraphicsCaptureInfo& info) {
+            return info.attributes.find(GraphicsAttributeName::ExposureTime);
+        };
+
+        GoPxLSdk::GoDataSet dataSet;
+        auto stampMessage = stamp(7, 1000);
+        GoGdpMsgTests::setStampEncoder(*stampMessage, -12);
+        dataSet.Add(stampMessage);
+        auto image = std::make_shared<GoPxLSdk::GoGdpImage>();
+        GoGdpMsgTests::setImage(*image, 1, 1, GoPxLSdk::GoGdpPixelFormat::Mono8, std::vector<k8u>{7});
+        GoGdpMsgTests::setExposure(*image, 1500000.0F);
+        dataSet.Add(image);
+        auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
+        GoGdpMsgTests::setUniformSurface(*surface, 2, 1, kPoint3d64f{1.0, 1.0, 1.0},
+            kPoint3d64f{0.0, 0.0, 0.0}, std::vector<k16s>{1, 2}, {});
+        GoGdpMsgTests::setExposure(*surface, 250000.0F);
+        dataSet.Add(surface);
+
+        const auto frame = capture(dataSet);
+        assert(frame.images().size() == 1U && frame.ranges().size() == 1U);
+        const auto& imageInfo = frame.images().front().descriptor.capture;
+        const auto& rangeInfo = frame.ranges().front().descriptor.capture;
+        for (const GraphicsCaptureInfo* info : {&imageInfo, &rangeInfo}) {
+            assert(info->camera.vendor == "LMI Technologies");
+            assert(info->camera.model == "Gocator 2440");
+            assert(info->camera.serialNumber == "191720");
+            assert(info->time.ticks == 1000U && info->time.clock == GraphicsClock::Device);
+            assert(info->time.ticksPerSecond == 0U && !info->time.nanoseconds());
+            const auto* encoder = info->attributes.find(GraphicsAttributeName::EncoderValue);
+            assert(encoder && encoder->integer == -12);
+        }
+        assert(exposureOf(imageInfo) && exposureOf(imageInfo)->real == 1500.0
+            && exposureOf(imageInfo)->unit == "us");
+        assert(exposureOf(rangeInfo) && exposureOf(rangeInfo)->real == 250.0);
+
+        // A profile without a stamp and without a reported exposure states neither.
+        GoPxLSdk::GoDataSet unstamped;
+        auto profile = std::make_shared<GoPxLSdk::GoGdpProfileUniform>();
+        GoGdpMsgTests::setUniformProfile(*profile, 2, kPoint3d64f{1.0, 1.0, 1.0},
+            kPoint3d64f{0.0, 0.0, 0.0}, std::vector<k16s>{1, 2});
+        unstamped.Add(profile);
+        const auto plain = capture(unstamped);
+        const auto& plainInfo = plain.ranges().front().descriptor.capture;
+        assert(plainInfo.time.clock == GraphicsClock::None);
+        assert(!exposureOf(plainInfo));
+        assert(!plainInfo.attributes.find(GraphicsAttributeName::EncoderValue));
+        assert(plainInfo.camera.serialNumber == "191720");
+
+        GoGdpMsgTests::setExposure(*profile, 100000.0F);
+        const auto exposed = capture(unstamped);
+        const auto* exposure = exposureOf(exposed.ranges().front().descriptor.capture);
+        assert(exposure && exposure->real == 100.0);
     }
 
     return 0;

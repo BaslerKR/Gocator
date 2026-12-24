@@ -124,6 +124,8 @@ protected:
     {
         if (!m_sensor) throw DeviceError("The Gocator is not open.", DeviceErrorKind::Unavailable);
         retrySubscriptions("capture start");
+        // Read before the frames arrive; a capture does not change which sensor produces them.
+        m_sensorIdentity = m_sensor->sensorIdentity();
         m_grabCallbackId = m_sensor->registerGrabCallback(
             [this](const GoPxLSdk::GoDataSet& dataSet, std::size_t) { onDataSet(dataSet); });
         bool started = false;
@@ -503,7 +505,8 @@ private:
         try {
             auto builder = frameBuilder();
             GocatorFrameAnomalies anomalies;
-            const auto conversion = m_adapter.fillFrame(dataSet, builder, &anomalies);
+            const auto conversion =
+                m_adapter.fillFrame(dataSet, builder, &anomalies, nullptr, m_sensorIdentity);
             for (const std::string& text : gocator_warnings::anomalyWarnings(anomalies))
                 log(LogLevel::Warning, text);
             if (!conversion.hasParts) {
@@ -521,6 +524,8 @@ private:
     std::unique_ptr<Gocator> m_sensor;
     std::string m_targetId;
     GocatorDataSetGraphicsFrameAdapter m_adapter;
+    /** Written by start() while nothing is received, read by the receive thread. */
+    gocator::SensorIdentity m_sensorIdentity;
     std::atomic<bool> m_accepting{false};
     std::atomic<std::uint32_t> m_refreshPending{0};
     std::atomic<std::uint64_t> m_datasets{0};
@@ -538,6 +543,16 @@ private:
 
 class GocatorPlugin final : public playground::DevicePlugin
 {
+public:
+    GocatorPlugin()
+    {
+        Gocator::setLog([this](const std::string& message, const bool warning) {
+            log(warning ? LogLevel::Warning : LogLevel::Info, message);
+        });
+    }
+
+    ~GocatorPlugin() override { Gocator::setLog({}); }
+
 protected:
     std::vector<playground::DeviceInfo> findDevices() override
     {
@@ -551,7 +566,7 @@ protected:
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         const bool searched = gocator::needsSearch(m_devices, address);
-        if (searched) search();
+        if (searched) searchFor(address);
         Gocator probe;
         probe.setCachedDevices(m_devices);
         std::string error;
@@ -569,7 +584,7 @@ protected:
         // connection describes only a device that no search reaches, for example behind a router.
         if (const auto known = gocator_catalog::announcedEntry(m_devices, targetId)) return known;
         if (!searched) {
-            search();
+            searchFor(address);
             if (const auto found = gocator_catalog::announcedEntry(m_devices, targetId)) return found;
         }
         return gocator_catalog::announcedEntry({connected}, targetId);
@@ -585,6 +600,14 @@ protected:
     }
 
 private:
+    /** Searches for one address; a failed search still leaves the connection to try. Needs m_mutex. */
+    void searchFor(const std::string& address)
+    {
+        const std::string error = search();
+        if (!error.empty())
+            log(LogLevel::Warning, "The search for the Gocator at \"" + address + "\" failed: " + error);
+    }
+
     /** Searches the network again and returns what went wrong, or an empty text. Needs m_mutex. */
     std::string search()
     {

@@ -250,7 +250,16 @@ public:
 
     std::string getConnectedAddress() const;
     DeviceInfo getConnectedDeviceInfo() const;
+    /** @brief Reads which sensor produces the data with one REST request; empty when disconnected. */
+    [[nodiscard]] gocator::SensorIdentity sensorIdentity() const;
 
+    /** @brief Receives a message of this module; may be called from any thread. */
+    using Log = std::function<void(const std::string& message, bool warning)>;
+    /**
+     * @brief Sets where the messages of all instances go; without it they are dropped.
+     * @note A failure that a call returns or throws is not reported here as well.
+     */
+    static void setLog(Log log);
     static void syslog(const std::string& message, bool warning = false);
 
 private:

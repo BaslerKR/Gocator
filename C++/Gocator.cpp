@@ -9,7 +9,6 @@
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
-#include <iostream>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -45,42 +44,19 @@ constexpr const char* EXPOSURE_PARAMETER_PATH = "/parameters/exposureSettings/si
     throw std::invalid_argument("Unknown Gocator parameter target: " + type);
 }
 
-[[nodiscard]] const char* parameterTargetName(Gocator::ParameterTarget target)
-{
-    if (target == Gocator::ParameterTarget::System) return "system";
-    return target == Gocator::ParameterTarget::Scanner ? "scanner" : "sensor";
-}
-
-[[nodiscard]] std::string deviceSummary(const gocator::GocatorDeviceInfo& device)
-{
-    std::string summary = "-- address=" + device.address
-        + " model=" + (device.deviceModel.empty() ? "<unknown>" : device.deviceModel)
-        + " serial=" + std::to_string(device.serialNumber)
-        + " controlPort=" + std::to_string(device.controlPort)
-        + " gdpPort=" + std::to_string(device.gdpPort);
-
-    if (device.remote) summary += " remote=true";
-    if (device.addressConflict) summary += " addressConflict=true";
-    return summary;
-}
+std::mutex logMutex;
+std::shared_ptr<const Gocator::Log> logSink;
 
 [[nodiscard]] gocator::GocatorConnectionConfig resolveTarget(
     const gocator::GocatorTargetEndpoint& endpoint)
 {
     if (!endpoint.address.empty())
-    {
-        Gocator::syslog("Using manual Gocator target: " + endpoint.address
-            + " controlPort=" + std::to_string(endpoint.controlPort) + ".");
         return gocator::GocatorDiscovery::manualTarget(endpoint.address, endpoint.controlPort);
-    }
 
-    Gocator::syslog("Resolving local Gocator target by discovery.");
     const gocator::GocatorDiscovery discovery;
     const std::vector<gocator::GocatorDeviceInfo> devices = discovery.discover({3000, false});
-    Gocator::syslog("Local discovery found " + std::to_string(devices.size()) + " device(s).");
     for (const gocator::GocatorDeviceInfo& device : devices)
     {
-        Gocator::syslog(deviceSummary(device));
         if (device.canConnectLocally())
         {
             return device.connectionConfig();
@@ -338,9 +314,9 @@ struct Gocator::Impl
         subscribeResource(ParameterTarget::Scanner, failures);
         subscribeResource(ParameterTarget::Sensor, failures);
         subscribeResource(ParameterTarget::System, failures);
-        for (const auto& failure : failures)
-            syslog("Gocator parameter subscription unavailable: " + failure, true);
         if (error) *error = joinSubscriptionFailures(failures);
+        else if (!failures.empty())
+            syslog("Gocator parameter subscriptions unavailable: " + joinSubscriptionFailures(failures), true);
         return disconnectReady || scannerListenerId != 0 || sensorListenerId != 0 || systemListenerId != 0;
     }
 
@@ -491,15 +467,10 @@ struct Gocator::Impl
     {
         if (error) error->clear();
         std::unique_lock<std::recursive_mutex> lock(controlMutex);
-        if (isOpened.load())
-        {
-            Gocator::syslog("Open skipped: Gocator is already connected to " + ipAddress + ".");
-            return true;
-        }
+        if (isOpened.load()) return true;
 
         try
         {
-            Gocator::syslog("Try to open Gocator" + std::string(ip.empty() ? " by discovery." : " at " + ip + "."));
             auto endpoint = gocator::parseTargetId(ip);
             if (!endpoint.explicitPort && !ip.empty()) {
                 std::vector<DeviceInfo> discovered;
@@ -515,9 +486,6 @@ struct Gocator::Impl
             auto target = resolveTarget(endpoint);
             const std::string targetId = gocator::targetIdForEndpoint(
                 target.address, target.controlPort);
-            Gocator::syslog("Resolved Gocator target: address=" + target.address
-                + " controlPort=" + std::to_string(target.controlPort)
-                + " timeoutMs=" + std::to_string(target.commandTimeoutMs) + ".");
             connection = std::make_unique<gocator::GocatorConnection>(target);
             resources = std::make_unique<gocator::GocatorResourceClient>(*connection);
             connection->connect();
@@ -530,14 +498,12 @@ struct Gocator::Impl
             }
             isOpened.store(true);
             resetEngineCache();
-            Gocator::syslog("Gocator connected: address=" + ipAddress
-                + " gdpPort=" + std::to_string(connection->gdpPort()) + ".");
         }
         catch (const std::exception& e)
         {
             // Keep the SDK reason: an address that was not discovered may still be refused.
             if (error) *error = e.what();
-            Gocator::syslog("Gocator open failed: " + std::string(e.what()), true);
+            else Gocator::syslog("Gocator open failed: " + std::string(e.what()), true);
             resources.reset();
             connection.reset();
             return false;
@@ -551,11 +517,6 @@ struct Gocator::Impl
     {
         std::unique_lock<std::recursive_mutex> lock(controlMutex);
         const bool wasOpened = isOpened.load();
-        if (wasOpened)
-        {
-            Gocator::syslog("Closing Gocator connection: address=" + ipAddress + ".");
-        }
-
         auto stopped = stopAcquisition();
         unsubscribeFromParameterChanges();
         resetEngineCache();
@@ -568,11 +529,7 @@ struct Gocator::Impl
         isOpened.store(false);
         lock.unlock();
 
-        if (wasOpened)
-        {
-            notifyStatus(ConnectionStatus, false);
-            Gocator::syslog("Gocator connection closed.");
-        }
+        if (wasOpened) notifyStatus(ConnectionStatus, false);
         finishStop(stopped, throwOnFailure);
     }
 
@@ -594,7 +551,6 @@ struct Gocator::Impl
             Gocator::syslog(std::string("Gocator acquisition output ") + step + " failed.", true);
         };
 
-        std::string engineId;
         std::string sourceId;
         bool replaySource = false;
         try {
@@ -603,7 +559,7 @@ struct Gocator::Impl
             if (detectedEngine.failed)
                 throw std::runtime_error("Unable to determine the Gocator scan engine.");
             if (detectedEngine.engineId) {
-                engineId = *detectedEngine.engineId;
+                const std::string& engineId = *detectedEngine.engineId;
                 const std::string scannerPath = "/scan/engines/" + engineId + "/scanners/scanner-0";
                 sourceId = gocator::readLiveOutputSource(engineId, [&] {
                     return resources->data(scannerPath).At(SCAN_MODE_PARAMETER_PATH).Get<int>();
@@ -637,10 +593,7 @@ struct Gocator::Impl
             [&] {
                 resources->call(GOCATOR_ADD_OUTPUT_PATH, gocator::outputRequest(sourceId, 0));
                 if (replaySource)
-                    Gocator::syslog("Gocator acquisition output: replay source=" + sourceId + ".");
-                else
-                    Gocator::syslog("Gocator acquisition output: engine=" + engineId
-                        + " source=" + sourceId + ".");
+                    Gocator::syslog("Gocator captures the replay source " + sourceId + ".");
             },
             reportFailure);
     }
@@ -650,30 +603,18 @@ struct Gocator::Impl
     {
         if (!isOpened.load())
         {
-            const std::string reason = "Gocator is not connected.";
-            Gocator::syslog("Set parameter skipped: " + reason + " target="
-                + std::string(parameterTargetName(target)) + " path=" + path + ".", true);
-            return {false, false, reason};
+            return {false, false, "Gocator is not connected."};
         }
         try
         {
-            Gocator::syslog("Setting Gocator parameter: target=" + std::string(parameterTargetName(target))
-                + " path=" + path + " value=" + jsonValue + ".");
             GoPxLSdk::GoJson patch;
             patch.Set(path, GoPxLSdk::GoJson(jsonValue));
             resources->setJson(getParameterTargetPath(target), patch);
-            Gocator::syslog("Gocator parameter applied: target=" + std::string(parameterTargetName(target))
-                + " path=" + path + ".");
             return {true, false, {}};
         }
         catch (const std::exception& e)
         {
-            const std::string reason = e.what();
-            Gocator::syslog("setParameterValue failed: " + reason
-                + " (target: " + parameterTargetName(target)
-                + ", path: " + path
-                + ", val: " + jsonValue + ")", true);
-            return {false, true, reason};
+            return {false, true, e.what()};
         }
     }
 
@@ -681,25 +622,13 @@ struct Gocator::Impl
     {
         std::unique_lock<std::recursive_mutex> lock(controlMutex);
 
-        if (!isOpened.load())
-        {
-            Gocator::syslog("Grab skipped: Gocator is not connected.", true);
-            return false;
-        }
-
-        if (isGrabbing.load())
-        {
-            Gocator::syslog("Grab skipped: Gocator is already grabbing.");
-            return false;
-        }
+        if (!isOpened.load() || isGrabbing.load()) return false;
 
         Gocator::GrabFailure failure = Gocator::GrabFailure::OutputPreparation;
         bool mayHaveEffect = false;
         bool localStartConfirmed = false;
         try
         {
-            Gocator::syslog("Starting Gocator grab: frames="
-                + std::string(frames == 0 ? "continuous" : std::to_string(frames)) + ".");
             failure = Gocator::GrabFailure::StateUnknown;
             const bool attachToRunning = connection->isRunning();
             if (attachToRunning) {
@@ -711,7 +640,6 @@ struct Gocator::Impl
             failure = Gocator::GrabFailure::GdpConnect;
             gdpClient = std::make_unique<GoPxLSdk::GoGdpClient>();
             gdpClient->Connect(connection->system().Address(), connection->gdpPort());
-            Gocator::syslog("Gocator GDP connected: gdpPort=" + std::to_string(connection->gdpPort()) + ".");
 
             frameSeq = 0;
             frameTarget = frames;
@@ -767,7 +695,6 @@ struct Gocator::Impl
         }
         catch (const std::exception& e)
         {
-            Gocator::syslog("Gocator grab failed: " + std::string(e.what()), true);
             auto stopped = stopAcquisition(localStartConfirmed);
             lock.unlock();
             finishStop(stopped, false);
@@ -776,7 +703,6 @@ struct Gocator::Impl
         }
         lock.unlock();
         notifyStatus(GrabbingStatus, true);
-        if (isGrabbing.load()) Gocator::syslog("Gocator grabbing started.");
         return true;
     }
 
@@ -804,7 +730,6 @@ struct Gocator::Impl
                     stopError = outcome.error;
                     stopFailed = true;
                 }
-                Gocator::syslog("Gocator stop failed: " + outcome.error, true);
             }
         }
 
@@ -818,16 +743,15 @@ struct Gocator::Impl
             std::lock_guard<std::mutex> dataLock(dataMutex);
             dataCallback = {};
         }
-        if (outcome.wasGrabbing)
-            Gocator::syslog("Gocator diagnostics: delivered=" + std::to_string(callbackState.deliveredFrames())
-                + " failed=" + std::to_string(callbackState.failedCallbacks()) + ".");
         return outcome;
     }
 
     void finishStop(const StopOutcome& outcome, const bool throwOnFailure)
     {
         if (outcome.wasGrabbing) notifyStatus(GrabbingStatus, false);
-        if (throwOnFailure && !outcome.error.empty()) throw std::runtime_error(outcome.error);
+        if (outcome.error.empty()) return;
+        if (throwOnFailure) throw std::runtime_error(outcome.error);
+        Gocator::syslog("Gocator stop failed: " + outcome.error, true);
     }
 
     void stop(const bool throwOnFailure = false)
@@ -906,10 +830,7 @@ struct Gocator::Impl
         callbackState.finishFrame();
         frameSeq++;
         if (frameTarget > 0 && frameSeq >= frameTarget)
-        {
-            Gocator::syslog("Gocator frame target reached: " + std::to_string(frameSeq) + " frame(s).");
             requestStopFromCallback(generation);
-        }
     }
 
     void requestStopFromCallback(const std::uint64_t generation)
@@ -955,13 +876,11 @@ Gocator::Gocator() : Gocator(std::function<void(gocator::OutputPreparationFailur
 Gocator::Gocator(std::function<void(gocator::OutputPreparationFailure)> outputFailure)
     : _impl(std::make_unique<Impl>(std::move(outputFailure)))
 {
-    syslog("New Gocator instance created.");
 }
 
 Gocator::~Gocator()
 {
     _impl->close();
-    syslog("Gocator instance destroyed.");
 }
 
 Gocator::CallbackId Gocator::registerStatusCallback(StatusCallback cb)
@@ -1103,7 +1022,6 @@ std::vector<Gocator::DeviceInfo> Gocator::discoverDevices(std::string* error)
 
         // Try standard discovery first. The SDK throws for an empty result, so
         // treat only that message as no devices and let classic discovery run.
-        syslog("Starting Gocator discovery: mode=standard timeoutMs=3000.");
         try
         {
             devices = discovery.discover({3000, false});
@@ -1116,19 +1034,16 @@ std::vector<Gocator::DeviceInfo> Gocator::discoverDevices(std::string* error)
             }
             devices.clear();
         }
-        syslog("Gocator standard discovery found " + std::to_string(devices.size()) + " device(s).");
 
         bool hasConnectableDevice = false;
         for (const auto& device : devices)
         {
-            syslog(deviceSummary(device));
             if (device.canConnectLocally()) hasConnectableDevice = true;
         }
 
         // If no usable device was found, try classic discovery for older G2/G3 sensors
         if (!hasConnectableDevice)
         {
-            syslog("Starting Gocator discovery: mode=classic timeoutMs=2000.");
             try
             {
                 devices = discovery.discover({2000, true});
@@ -1141,14 +1056,17 @@ std::vector<Gocator::DeviceInfo> Gocator::discoverDevices(std::string* error)
                 }
                 devices.clear();
             }
-            syslog("Gocator classic discovery found " + std::to_string(devices.size()) + " device(s).");
-            for (const auto& device : devices) syslog(deviceSummary(device));
         }
 
         result.reserve(devices.size());
         for (const auto& d : devices)
         {
-            if (!d.canConnectLocally()) continue;
+            if (!d.canConnectLocally())
+            {
+                if (d.addressConflict)
+                    syslog("The Gocator at " + d.address + " is not listed: its address is in conflict.", true);
+                continue;
+            }
             // Judged from the instance itself: a sensor that it hosts adds a model and a
             // serial number to show, but does not turn an application into a sensor.
             bool isVirt = (d.serialNumber == 0 || d.deviceModel.empty() || d.webPort == 8100);
@@ -1157,18 +1075,17 @@ std::vector<Gocator::DeviceInfo> Gocator::discoverDevices(std::string* error)
             result.push_back({d.address, identity.deviceModel, std::to_string(identity.serialNumber),
                 isVirt, d.controlPort});
         }
-        syslog("Gocator discovery completed: " + std::to_string(result.size()) + " device(s) available.");
         setCachedDevices(result);
     }
     catch (const std::exception& e)
     {
         if (error) *error = e.what();
-        syslog("Discovery failed: " + std::string(e.what()), true);
+        else syslog("Discovery failed: " + std::string(e.what()), true);
     }
     catch (...)
     {
         if (error) *error = "Unexpected discovery failure.";
-        syslog("Discovery failed with unknown error", true);
+        else syslog("Discovery failed with unknown error", true);
     }
     return result;
 }
@@ -1280,6 +1197,13 @@ Gocator::DeviceInfo Gocator::getConnectedDeviceInfo() const
     return info;
 }
 
+gocator::SensorIdentity Gocator::sensorIdentity() const
+{
+    std::lock_guard<std::recursive_mutex> lock(_impl->controlMutex);
+    if (!_impl->isOpened.load() || !_impl->resources) return {};
+    return gocator::readSensorIdentity([&](const std::string& path) { return _impl->resources->read(path); });
+}
+
 Gocator::SystemState Gocator::systemState() const
 {
     std::lock_guard<std::recursive_mutex> lock(_impl->controlMutex);
@@ -1358,12 +1282,12 @@ std::string Gocator::getParametersData(ParameterTarget target, std::string* erro
     catch (const std::exception& e)
     {
         if (error) *error = e.what();
-        syslog("getParametersData failed: " + std::string(e.what()), true);
+        else syslog("getParametersData failed: " + std::string(e.what()), true);
     }
     catch (...)
     {
         if (error) *error = "Gocator parameter read failed with an unknown error.";
-        syslog("getParametersData failed with an unknown error", true);
+        else syslog("getParametersData failed with an unknown error", true);
     }
     return "{}";
 }
@@ -1448,9 +1372,19 @@ void Gocator::invalidateParameterCache(ParameterTarget target)
     }
 }
 
+void Gocator::setLog(Log log)
+{
+    auto next = log ? std::make_shared<const Log>(std::move(log)) : nullptr;
+    std::lock_guard<std::mutex> lock(logMutex);
+    logSink = std::move(next);
+}
+
 void Gocator::syslog(const std::string& message, bool warning)
 {
-    const std::string line = "[Gocator] " + message + '\n';
-    std::ostream& stream = warning ? std::cerr : std::cout;
-    stream << line << std::flush;
+    std::shared_ptr<const Log> sink;
+    {
+        std::lock_guard<std::mutex> lock(logMutex);
+        sink = logSink;
+    }
+    if (sink) (*sink)(message, warning);
 }
