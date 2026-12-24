@@ -235,8 +235,8 @@ void GocatorPluginLogicTests::catalogStableIdentity()
         Gocator::DeviceInfo{"10.0.0.9", "", "0", true, gocator::kDefaultControlPort},
     });
     QCOMPARE(virtuals.size(), std::size_t{2});
-    QCOMPARE(virtuals[0].id, std::string("10.0.0.8"));
-    QCOMPARE(virtuals[1].id, std::string("10.0.0.9"));
+    QCOMPARE(virtuals[0].id, std::string("10.0.0.8:3600"));
+    QCOMPARE(virtuals[1].id, std::string("10.0.0.9:3600"));
     QVERIFY(virtuals[0].id != virtuals[1].id);
 }
 
@@ -255,6 +255,8 @@ void GocatorPluginLogicTests::endpointKeepsItsIdInEverySearch()
         QVERIFY(ids.insert(all[i].id).second);
         const auto target = gocator_catalog::connectTarget(all[i]);
         QCOMPARE(target, gocator::targetIdForDevice(devices[i]));
+        // An address alone is no id: findDevice() has to choose the port.
+        QVERIFY(all[i].id != devices[i].address);
 
         // The other answers of the search are missing.
         const auto alone = gocator_catalog::catalog({devices[i]});
@@ -386,7 +388,7 @@ void GocatorPluginLogicTests::sensorAndServiceAtOneAddressStaySeparate()
     };
     const auto entries = gocator_catalog::catalog(devices);
     QCOMPARE(entries.size(), std::size_t{2});
-    QCOMPARE(entries[0].id, std::string("192.168.0.139"));
+    QCOMPARE(entries[0].id, std::string("192.168.0.139:3600"));
     QCOMPARE(entries[0].name, std::string("Unknown (Virtual) - 192.168.0.139"));
     QCOMPARE(entries[1].id, std::string("192.168.0.139:4400"));
     QCOMPARE(entries[1].name, std::string("G4021 (Virtual) - 192.168.0.139:4400"));

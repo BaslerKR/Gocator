@@ -2,7 +2,7 @@
 
 - Port the Playground device plugin to Plugin SDK v1 (`sdk-v1` branch): one `playground_add_device_plugin()` package with the standard panel instead of the former controller/QML package. External setting changes now arrive by subscription and refresh the declared parameters (leaves that appear or vanish are redeclared; no polling, no stale cache), a lost connection ends the session through the GoSystem disconnect handler, typing an address or `address:port` connects directly, and a dataset that yields no frame fails Single at once with its reason. Device ids are model + serial with the address in the details. The repository now builds and tests standalone against an installed SDK, Qt and the bundled GoPxL SDK.
 
-- Find the sensor behind an address typed without a port even when no search ran before, instead of opening the GoPxL service on the default port of that computer.
+- Find the sensor behind an address typed without a port even when no search ran before, instead of opening the GoPxL service on the default port of that computer. This also holds after a search listed that service: the id of a virtual or serial-less device always contains its port.
 
 - Show in the panel why the Scanner or Sensor parameters are missing, and log a problem once instead of every second.
 

@@ -8,7 +8,9 @@
  * never on the other search results, because a search can miss an answer: model and serial
  * number, and the control port unless it is the default one. A sensor keeps this id when its
  * address changes. A virtual or serial-less sensor has no stable serial, so its id is the
- * endpoint. The connect target ("address" or "address:port") is the detail "Address".
+ * endpoint, always with its port: an address alone names a computer, on which a GoPxL service and
+ * a sensor can answer on different ports, and GocatorPlugin::findDevice() decides between them.
+ * The connect target ("address" or "address:port") is the detail "Address".
  */
 
 #include <Playground/DevicePlugin.h>
@@ -63,7 +65,7 @@ inline std::string stableDeviceId(const Gocator::DeviceInfo& device)
             id += ":" + std::to_string(device.controlPort);
         return id;
     }
-    return gocator::targetIdForDevice(device);
+    return device.address + ":" + std::to_string(device.controlPort);
 }
 
 inline playground::DeviceInfo catalogEntry(const Gocator::DeviceInfo& device)
