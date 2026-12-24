@@ -64,18 +64,12 @@ struct StampInfo
 void applyCommonFrameFields(RangeFrame& frame,
                             const int width,
                             const int height,
-                            const kPoint3d64f& resolution,
-                            const kPoint3d64f& offset,
                             const std::string& id)
 {
     frame.width = width;
     frame.height = height;
     frame.lengthUnit = GraphicsLengthUnit::Millimeter;
-    frame.xScale = resolution.x != 0.0 ? resolution.x : 1.0;
-    frame.yScale = resolution.y != 0.0 ? resolution.y : 1.0;
     frame.zScale = 1.0;
-    frame.xOffset = offset.x;
-    frame.yOffset = offset.y;
     frame.zOffset = 0.0;
     frame.rangeField = {
         "gocator.range",
@@ -823,6 +817,32 @@ struct RangePartPlan
     return false;
 }
 
+/**
+ * Sets how X and Y of a range are to be read. A point cloud carries them in its channels. A uniform
+ * range is physical only when its message gives the distances; a single profile row needs X alone.
+ * Scale and offset describe uniform X/Y only and stay at their defaults otherwise.
+ */
+void applyXYCoordinates(RangeFrame& frame, const RangeInput& input, const bool explicitXY) noexcept
+{
+    const auto given = [](const double distance) { return std::isfinite(distance) && distance != 0.0; };
+    if (explicitXY)
+    {
+        frame.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
+    }
+    else if (given(input.resolution.x) && (input.profile || given(input.resolution.y)))
+    {
+        frame.xyCoordinateMode = RangeFrameXYCoordinateMode::UniformPhysical;
+        frame.xScale = input.resolution.x;
+        frame.yScale = input.profile ? 1.0 : input.resolution.y; // One row has no Y distance.
+        frame.xOffset = input.offset.x;
+        frame.yOffset = input.offset.y;
+    }
+    else
+    {
+        frame.xyCoordinateMode = RangeFrameXYCoordinateMode::PixelGrid;
+    }
+}
+
 [[nodiscard]] RangePartPlan planRange(
     const RangeInput& input, const GoPxLSdk::GoGdpMsg& message, const StampInfo& stamp,
     const AnomalySink& sink, const std::uint32_t partIndex)
@@ -944,10 +964,9 @@ struct RangePartPlan
     conversion.resolution = input.resolution;
     conversion.offset = input.offset;
     applyCommonFrameFields(conversion.fields, conversion.width, conversion.height,
-        conversion.resolution, conversion.offset, frameId(message, stamp));
-    if (input.profile) conversion.fields.yScale = 1.0;
-    if (hasGraphicsRangeChannel(conversion.channels, GraphicsRangeChannel::XY))
-        conversion.fields.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
+        frameId(message, stamp));
+    applyXYCoordinates(conversion.fields, input,
+        hasGraphicsRangeChannel(conversion.channels, GraphicsRangeChannel::XY));
     if (hasGraphicsRangeChannel(conversion.channels, GraphicsRangeChannel::Intensity))
     {
         conversion.fields.intensityBits = intensityBits;

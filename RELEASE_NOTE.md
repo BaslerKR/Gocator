@@ -1,5 +1,7 @@
 ## Unreleased
 
+- A uniform profile or surface whose message gives no X/Y distance is now a pixel grid instead of claiming a pitch of 1 mm, and point clouds no longer repeat a scale and offset beside their X/Y samples.
+
 - Images and ranges now carry the exposure time of their message, the encoder value of the stamp, and the vendor, model and serial number of the sensor. The model and serial number stay empty when several sensors are visible. The timestamp unit remains unknown because the GoPxL SDK headers do not state it.
 
 - Messages that only reached the console now go to the Playground log, and progress notices are gone. Consumers of the core library receive them through `Gocator::setLog()`.

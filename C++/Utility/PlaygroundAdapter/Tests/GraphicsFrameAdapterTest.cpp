@@ -586,7 +586,7 @@ void expectCalibratedSurface(const GraphicsFrame& converted, const bool withImag
     assert(range.frameId == "42");
     assert(converted.metadata().sourceName.empty()); // the SDK fills it at delivery
     assert(converted.metadata().frameId == "42");
-    assert(converted.metadata().frameIndex == 0U); // unset: the SDK fills it at delivery
+    assert(converted.metadata().frameIndex == GraphicsFrameMetadata{}.frameIndex); // unset
 }
 
 } // namespace
@@ -1128,7 +1128,7 @@ int main()
         const auto converted = convertFrame(adapter, dataSet, storage);
         assert(converted.has_value());
         const RangeFrame& frame = converted->ranges().front().payload;
-        expectRange(frame, 2, 1, RangeFrameXYCoordinateMode::ExplicitXY, 0.5, 0.25, 10.0, 20.0);
+        expectRange(frame, 2, 1, RangeFrameXYCoordinateMode::ExplicitXY, 1.0, 1.0, 0.0, 0.0);
         expectArray(frame.xValues, {11.0F, 0.0F}, "surface X");
         expectArray(frame.yValues, {20.75F, 0.0F}, "surface Y");
         expectArray(frame.zValues, {7.0F, 0.0F}, "surface Z");
@@ -1152,7 +1152,7 @@ int main()
         const auto converted = convertFrame(adapter, dataSet, storage);
         assert(converted.has_value());
         const RangeFrame& frame = converted->ranges().front().payload;
-        expectRange(frame, 2, 1, RangeFrameXYCoordinateMode::ExplicitXY, 2.0, 1.0, 10.0, 0.0);
+        expectRange(frame, 2, 1, RangeFrameXYCoordinateMode::ExplicitXY, 1.0, 1.0, 0.0, 0.0);
         expectArray(frame.xValues, {12.0F, 0.0F}, "profile X");
         expectArray(frame.yValues, {0.0F, 0.0F}, "profile Y");
         expectArray(frame.zValues, {0.0F, 0.0F}, "profile Z");
@@ -1178,15 +1178,37 @@ int main()
         const auto converted = convertFrame(adapter, dataSet, storage);
         assert(converted.has_value());
         const RangeFrame& frame = converted->ranges().front().payload;
-        expectRange(frame, 3, 1, RangeFrameXYCoordinateMode::UniformPhysical, 1.0, 1.0, 0.0, 0.0);
+        expectRange(frame, 3, 1, RangeFrameXYCoordinateMode::PixelGrid, 1.0, 1.0, 0.0, 0.0);
         expectArray(frame.zValues, {1.5F, 0.0F, 2.5F}, "profile Z");
         expectMask(frame.validMask, {1U, 0U, 1U});
         expectArray(frame.intensity, {1.0F, 2.0F, 3.0F}, "profile intensity");
         assert(frame.intensityBits == 8U);
         assert(frame.intensityField.bitsPerSample == 8U);
         assert(frame.frameId == "9");
-        assert(converted->metadata().frameIndex == 0U); // unset: the SDK fills it at delivery
+        assert(converted->metadata().frameIndex == GraphicsFrameMetadata{}.frameIndex); // unset
         assert(storage.calls == 1U && storage.usedBytes == storage.requestedBytes);
+    }
+
+    // Uniform X/Y are physical only with the distances of the message. A profile needs X alone,
+    // a surface needs both.
+    {
+        GoPxLSdk::GoDataSet profileSet;
+        auto profile = std::make_shared<GoPxLSdk::GoGdpProfileUniform>();
+        GoGdpMsgTests::setUniformProfile(*profile, 2, {0.25, 0.0, 0.5}, {10.0, 0.0, 0.0}, {1, 2});
+        profileSet.Add(profile);
+        const auto line = convertFrame(adapter, profileSet, localSource);
+        assert(line.has_value());
+        expectRange(line->ranges().front().payload, 2, 1,
+            RangeFrameXYCoordinateMode::UniformPhysical, 0.25, 1.0, 10.0, 0.0);
+
+        GoPxLSdk::GoDataSet surfaceSet;
+        auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
+        GoGdpMsgTests::setUniformSurface(*surface, 2, 1, {0.25, 0.0, 0.5}, {10.0, 20.0, 0.0}, {1, 2}, {});
+        surfaceSet.Add(surface);
+        const auto grid = convertFrame(adapter, surfaceSet, localSource);
+        assert(grid.has_value());
+        expectRange(grid->ranges().front().payload, 2, 1,
+            RangeFrameXYCoordinateMode::PixelGrid, 1.0, 1.0, 0.0, 0.0);
     }
 
     // A refused range context drops the frame before any reserve or copy.
