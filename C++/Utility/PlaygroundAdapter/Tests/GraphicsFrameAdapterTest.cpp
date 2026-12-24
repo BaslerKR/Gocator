@@ -586,7 +586,7 @@ void expectCalibratedSurface(const GraphicsFrame& converted, const bool withImag
     assert(range.frameId == "42");
     assert(converted.metadata().sourceName.empty()); // the SDK fills it at delivery
     assert(converted.metadata().frameId == "42");
-    assert(converted.metadata().frameIndex == GraphicsFrameMetadata{}.frameIndex); // unset
+    assert(converted.metadata().frameIndex == std::uint64_t{42});
 }
 
 } // namespace
@@ -1185,7 +1185,7 @@ int main()
         assert(frame.intensityBits == 8U);
         assert(frame.intensityField.bitsPerSample == 8U);
         assert(frame.frameId == "9");
-        assert(converted->metadata().frameIndex == GraphicsFrameMetadata{}.frameIndex); // unset
+        assert(!converted->metadata().frameIndex); // The message has no stamp.
         assert(storage.calls == 1U && storage.usedBytes == storage.requestedBytes);
     }
 

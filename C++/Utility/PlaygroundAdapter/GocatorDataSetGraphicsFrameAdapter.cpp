@@ -1291,10 +1291,10 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
 
     const GoPxLSdk::GoGdpMsg& primaryMsg =
         firstRangePart() ? *firstRangePart()->message : *firstImagePart()->message;
-    // sourceName and frameIndex stay unset: the SDK fills both for every plugin
-    // (a number per source and the device name) when the frame is delivered.
+    // sourceName stays unset: the SDK names the source after the device when the frame is delivered.
     GraphicsFrameMetadata& metadata = builder.metadata();
     metadata.frameId = frameId(primaryMsg, stamp);
+    if (stamp.valid) metadata.frameIndex = stamp.frameIndex;
     metadata.attributes.setInteger("gocator.datasetId",
                                    static_cast<std::int64_t>(primaryMsg.DataSetId()));
 
