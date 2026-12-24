@@ -4,6 +4,7 @@
 #include "GocatorAnomalyWarnings.h"
 #include "GocatorCatalog.h"
 #include "GocatorParameterTree.h"
+#include "GocatorScopeProblem.h"
 
 #include <GoPxLSdk/GoJson.h>
 
@@ -73,6 +74,7 @@ private slots:
     void catalogStableIdentity();
     void endpointKeepsItsIdInEverySearch();
     void anomalyWarningsAllReported();
+    void scopeProblemIsReadAgainUntilItIsGone();
     void subscriptionRequiresConnection();
     void disconnectCallbackFenced();
     void sensorAndServiceAtOneAddressStaySeparate();
@@ -397,6 +399,38 @@ void GocatorPluginLogicTests::parametersDataReportsClosedError()
     std::string error = "unchanged";
     QCOMPARE(sensor.getParametersData(Gocator::ParameterTarget::Scanner, &error), std::string("{}"));
     QVERIFY(error.find("disconnected") != std::string::npos);
+}
+
+void GocatorPluginLogicTests::scopeProblemIsReadAgainUntilItIsGone()
+{
+    GocatorScopeProblem scope;
+    // Declared well at first: nothing to show and nothing to read again.
+    QVERIFY(!scope.update(""));
+    QVERIFY(!scope.takeRetry());
+
+    // A later read fails. No notification follows, so the plugin itself has to read again.
+    QVERIFY(scope.update("could not be read: timeout"));
+    QVERIFY(scope.takeRetry());
+    // A notification during the wait neither shows the same problem again nor schedules a second read.
+    QVERIFY(!scope.update("could not be read: timeout"));
+    QVERIFY(!scope.takeRetry());
+
+    // Still failing when the read is due, so another one follows.
+    QVERIFY(scope.retryDue());
+    QVERIFY(!scope.update("could not be read: timeout"));
+    QVERIFY(scope.takeRetry());
+
+    // The next read works: the line goes away and the reads end.
+    QVERIFY(scope.retryDue());
+    QVERIFY(scope.update(""));
+    QVERIFY(scope.text().empty());
+    QVERIFY(!scope.takeRetry());
+
+    // A read that a notification caused can solve the problem before the scheduled one is due.
+    QVERIFY(scope.update("could not be read: timeout"));
+    QVERIFY(scope.takeRetry());
+    QVERIFY(scope.update(""));
+    QVERIFY(!scope.retryDue());
 }
 
 QTEST_MAIN(GocatorPluginLogicTests)

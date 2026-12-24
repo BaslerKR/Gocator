@@ -3,6 +3,7 @@
 #include "Gocator.h"
 #include "GocatorAnomalyWarnings.h"
 #include "GocatorCatalog.h"
+#include "GocatorScopeProblem.h"
 #include "GocatorDataSetGraphicsFrameAdapter.h"
 #include "GocatorParameterTree.h"
 
@@ -282,27 +283,25 @@ private:
         }
     }
 
-    void scheduleRetryIfEmpty(const Gocator::ParameterTarget target)
+    /** Reads a scope again in a second as long as it has a problem. */
+    void retryProblem(const Gocator::ParameterTarget target)
     {
-        if (m_leaves[target].empty() && m_accepting.load(std::memory_order_acquire)) {
-            // The first read can fail transiently; retry until the scope appears. Once leaves
-            // exist, subscriptions alone drive refreshes and this stops.
-            runLater([this, target] {
-                if (m_accepting.load(std::memory_order_acquire) && m_sensor && m_leaves[target].empty())
-                    refreshScope(target);
-            }, std::chrono::seconds(1));
-        }
+        if (!m_accepting.load(std::memory_order_acquire) || !m_scopeProblems[target].takeRetry()) return;
+        runLater([this, target] {
+            if (m_scopeProblems[target].retryDue() && m_accepting.load(std::memory_order_acquire) && m_sensor)
+                refreshScope(target);
+        }, std::chrono::seconds(1));
     }
 
     /**
      * Shows in the panel why a scope has no current parameters; an empty @p problem removes the
-     * line. The scope is read again every second, so only a new problem is logged.
+     * line. Only a new problem is logged, because the scope is read again until it is gone.
      */
     void showScopeProblem(const Gocator::ParameterTarget target, const std::string& problem)
     {
-        std::string& shown = m_scopeProblems[target];
-        if (shown == problem) return;
-        shown = problem;
+        const bool changed = m_scopeProblems[target].update(problem);
+        retryProblem(target);
+        if (!changed) return;
         const std::string scope = scopeName(target);
         const std::string id = scope + "Parameters";
         if (problem.empty()) {
@@ -343,21 +342,16 @@ private:
                 fresh.emplace(leaf.path, leaf);
         } catch (const std::exception& e) {
             showScopeProblem(target, std::string("could not be read: ") + e.what());
-            scheduleRetryIfEmpty(target);
             return;
         } catch (...) {
             showScopeProblem(target, "could not be read.");
-            scheduleRetryIfEmpty(target);
             return;
         }
         showScopeProblem(target, fresh.empty() ? "are not offered by the sensor. Check that a sensor is "
                                                  "connected to this GoPxL system." : "");
 
         auto& stored = m_leaves[target];
-        if (stored.empty() && fresh.empty()) {
-            scheduleRetryIfEmpty(target);
-            return;
-        }
+        if (stored.empty() && fresh.empty()) return;
         bool structureSame = stored.size() == fresh.size();
         if (structureSame) {
             for (const auto& [path, leaf] : fresh) {
@@ -371,7 +365,6 @@ private:
         if (structureSame) {
             stored = std::move(fresh);
             parametersChanged();
-            scheduleRetryIfEmpty(target);
             return;
         }
 
@@ -380,7 +373,6 @@ private:
         removeParameters(scope);
         for (const auto& entry : stored)
             declareLeaf(target, scope, entry.first);
-        scheduleRetryIfEmpty(target);
     }
 
     void declareLeaf(const Gocator::ParameterTarget target, const std::string& scope,
@@ -535,7 +527,7 @@ private:
     /** Last reported subscription failure text; device thread only. */
     std::string m_subscriptionError;
     /** Why a scope has no current parameters, as shown in the panel; device thread only. */
-    std::map<Gocator::ParameterTarget, std::string> m_scopeProblems;
+    std::map<Gocator::ParameterTarget, GocatorScopeProblem> m_scopeProblems;
     std::uint64_t m_capture = 0;
     bool m_grabbing = false;
     Gocator::CallbackId m_grabCallbackId = 0;
