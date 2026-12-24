@@ -295,6 +295,30 @@ private:
     }
 
     /**
+     * Shows in the panel why a scope has no current parameters; an empty @p problem removes the
+     * line. The scope is read again every second, so only a new problem is logged.
+     */
+    void showScopeProblem(const Gocator::ParameterTarget target, const std::string& problem)
+    {
+        std::string& shown = m_scopeProblems[target];
+        if (shown == problem) return;
+        shown = problem;
+        const std::string scope = scopeName(target);
+        const std::string id = scope + "Parameters";
+        if (problem.empty()) {
+            removeStatus(id);
+            return;
+        }
+        playground::DeviceStatus status;
+        status.id = id;
+        status.label = scope + " parameters";
+        status.tone = playground::StatusTone::Attention;
+        status.unavailableReason = "The " + scope + " parameters " + problem;
+        log(LogLevel::Warning, status.unavailableReason);
+        setStatus(std::move(status));
+    }
+
+    /**
      * Reads schema and data of one scope and reconciles the declared leaves. When the leaf
      * structure is unchanged, only the stored leaves are replaced (bounds, choices, access)
      * and the change is reported, so the list stays put. Only a structural change removes
@@ -318,16 +342,22 @@ private:
             for (const auto& leaf : gocator::flattenResource(schema, data))
                 fresh.emplace(leaf.path, leaf);
         } catch (const std::exception& e) {
-            log(LogLevel::Warning, "Gocator " + scope + " parameters could not be read: " + e.what());
+            showScopeProblem(target, std::string("could not be read: ") + e.what());
             scheduleRetryIfEmpty(target);
             return;
         } catch (...) {
-            log(LogLevel::Warning, "Gocator " + scope + " parameters could not be read.");
+            showScopeProblem(target, "could not be read.");
             scheduleRetryIfEmpty(target);
             return;
         }
+        showScopeProblem(target, fresh.empty() ? "are not offered by the sensor. Check that a sensor is "
+                                                 "connected to this GoPxL system." : "");
 
         auto& stored = m_leaves[target];
+        if (stored.empty() && fresh.empty()) {
+            scheduleRetryIfEmpty(target);
+            return;
+        }
         bool structureSame = stored.size() == fresh.size();
         if (structureSame) {
             for (const auto& [path, leaf] : fresh) {
@@ -504,6 +534,8 @@ private:
     std::atomic<std::uint64_t> m_datasets{0};
     /** Last reported subscription failure text; device thread only. */
     std::string m_subscriptionError;
+    /** Why a scope has no current parameters, as shown in the panel; device thread only. */
+    std::map<Gocator::ParameterTarget, std::string> m_scopeProblems;
     std::uint64_t m_capture = 0;
     bool m_grabbing = false;
     Gocator::CallbackId m_grabCallbackId = 0;
@@ -518,16 +550,16 @@ protected:
     std::vector<playground::DeviceInfo> findDevices() override
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        std::string error;
-        const std::vector<Gocator::DeviceInfo> devices = m_discovery.discoverDevices(&error);
-        m_devices = devices;
+        const std::string error = search();
         if (!error.empty()) searchProblem(error);
-        return gocator_catalog::catalog(devices);
+        return gocator_catalog::catalog(m_devices);
     }
 
     std::optional<playground::DeviceInfo> findDevice(const std::string& address) override
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        const bool searched = gocator::needsSearch(m_devices, address);
+        if (searched) search();
         Gocator probe;
         probe.setCachedDevices(m_devices);
         std::string error;
@@ -544,10 +576,9 @@ protected:
         // A connection reports its sensor differently from a search, and a device has one id. The
         // connection describes only a device that no search reaches, for example behind a router.
         if (const auto known = gocator_catalog::announcedEntry(m_devices, targetId)) return known;
-        auto devices = m_discovery.discoverDevices();
-        if (const auto found = gocator_catalog::announcedEntry(devices, targetId)) {
-            m_devices = std::move(devices);
-            return found;
+        if (!searched) {
+            search();
+            if (const auto found = gocator_catalog::announcedEntry(m_devices, targetId)) return found;
         }
         return gocator_catalog::announcedEntry({connected}, targetId);
     }
@@ -562,6 +593,14 @@ protected:
     }
 
 private:
+    /** Searches the network again and returns what went wrong, or an empty text. Needs m_mutex. */
+    std::string search()
+    {
+        std::string error;
+        m_devices = m_discovery.discoverDevices(&error);
+        return error;
+    }
+
     Gocator m_discovery;
     std::vector<Gocator::DeviceInfo> m_devices;
     std::mutex m_mutex;

@@ -49,6 +49,29 @@ template<class Device>
     return {targetId, kDefaultControlPort, false};
 }
 
+/** @brief True for a device that announces a real sensor on a usable control port. */
+template<class Device>
+[[nodiscard]] bool announcesSensor(const Device& device)
+{
+    return device.controlPort != 0 && !device.serial.empty() && device.serial != "0";
+}
+
+/**
+ * @brief True when the control port of @p targetId is only a guess without a search.
+ *
+ * One computer can run a GoPxL service on the default port and its sensor on another one. An
+ * address without a port then reaches the service, which has no sensor to capture from.
+ */
+template<class Device>
+[[nodiscard]] bool needsSearch(const std::vector<Device>& devices, const std::string& targetId)
+{
+    const auto endpoint = parseTargetId(targetId);
+    if (endpoint.explicitPort) return false;
+    for (const auto& device : devices)
+        if (device.address == endpoint.address && announcesSensor(device)) return false;
+    return true;
+}
+
 /**
  * @brief Picks the control port for an address given without one.
  *
@@ -62,8 +85,7 @@ template<class Device>
     std::uint16_t sensorPort = 0;
     bool severalSensors = false;
     for (const auto& device : devices) {
-        if (device.address != address || device.controlPort == 0) continue;
-        if (device.serial.empty() || device.serial == "0") continue;
+        if (device.address != address || !announcesSensor(device)) continue;
         if (sensorPort != 0 && sensorPort != device.controlPort) severalSensors = true;
         sensorPort = device.controlPort;
     }

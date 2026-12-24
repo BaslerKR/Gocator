@@ -30,6 +30,7 @@ private slots:
     void targetIdEncodingAndParsing();
     void controlPortSelectionSkipsZeroAndPrefersDefault();
     void controlPortSelectionPrefersTheOnlySensor();
+    void addressWithoutPortNeedsSearchUntilItsSensorIsKnown();
     void hostedSensorIsFoundByApplication();
     void systemStartOwnershipTracksOnlyConfirmedStarts();
     void discoveryEligibilityRequiresUsablePorts();
@@ -267,6 +268,22 @@ void GocatorSelectionTests::controlPortSelectionPrefersTheOnlySensor()
     QCOMPARE(gocator::controlPortForTarget(devices, "192.168.0.139").port, gocator::kDefaultControlPort);
     devices.erase(devices.begin());
     QVERIFY(gocator::controlPortForTarget(devices, "192.168.0.139").ambiguous);
+}
+
+void GocatorSelectionTests::addressWithoutPortNeedsSearchUntilItsSensorIsKnown()
+{
+    std::vector<Gocator::DeviceInfo> devices;
+    QVERIFY(gocator::needsSearch(devices, "192.168.0.139"));
+    QVERIFY(!gocator::needsSearch(devices, "192.168.0.139:4400"));
+
+    // The service of a computer answers on the default port, but the sensor is elsewhere.
+    devices.push_back({"192.168.0.139", "", "0", true, gocator::kDefaultControlPort});
+    devices.push_back({"192.168.0.105", "4021", "55", true, 3610});
+    devices.push_back({"192.168.0.139", "5512", "153472", false, 0});
+    QVERIFY(gocator::needsSearch(devices, "192.168.0.139"));
+
+    devices.push_back({"192.168.0.139", "4021", "191720", true, 4400});
+    QVERIFY(!gocator::needsSearch(devices, "192.168.0.139"));
 }
 
 void GocatorSelectionTests::hostedSensorIsFoundByApplication()
