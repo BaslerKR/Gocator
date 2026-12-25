@@ -658,7 +658,7 @@ int main()
         assert(converted && converted->images().size() == 1U);
         const auto& result = converted->images().front().payload;
         assert(result.pixelFormat == GraphicsImagePixelFormat::BayerGR10);
-        assert(result.bitAlignment == GraphicsImageBitAlignment::LeastSignificant);
+        assert(result.packing == GraphicsImagePacking::LowBits);
         assert(result.stride == 4 && result.pixels.size() == 8U);
         const auto* samples = reinterpret_cast<const std::uint16_t*>(result.data());
         assert((samples[0] & 0x3FFU) == 0U);
@@ -676,8 +676,8 @@ int main()
         const auto converted = convertFrame(adapter, dataSet, localSource);
         assert(converted && converted->images().size() == 1U);
         const auto& result = converted->images().front().payload;
-        assert(result.pixelFormat == GraphicsImagePixelFormat::Mono12Packed);
-        assert(result.bitAlignment == GraphicsImageBitAlignment::Packed);
+        assert(result.pixelFormat == GraphicsImagePixelFormat::Mono12);
+        assert(result.packing == GraphicsImagePacking::Packed);
         assert(result.stride == 3 && result.pixels.size() == 3U);
     }
 
@@ -687,11 +687,12 @@ int main()
         GoGdpMsgTests::setImageBuffer(*image, 2, 1, GoPxLSdk::GoGdpPixelFormat::Mono12Packed,
             2U, 3U, std::vector<k8u>{0x23, 0xC1, 0xAB});
         dataSet.Add(image);
-        // The GEV packed format maps to the nearest GraphicsEngine format instead of being refused.
+        // The packed formats of GigE Vision put two samples into three bytes, unlike the "p" formats.
         const auto converted = convertFrame(adapter, dataSet, localSource);
         assert(converted && converted->images().size() == 1U);
         const auto& result = converted->images().front().payload;
-        assert(result.pixelFormat == GraphicsImagePixelFormat::Mono12Packed);
+        assert(result.pixelFormat == GraphicsImagePixelFormat::Mono12);
+        assert(result.packing == GraphicsImagePacking::PackedPairs);
         assert(result.stride == 3 && result.pixels.size() == 3U);
     }
 
@@ -825,7 +826,7 @@ int main()
         dataSet.Add(surface);
         const auto converted = convertFrameWithRejection(adapter, dataSet, localSource, rejection);
         assert(converted && converted->images().size() == 1U && converted->ranges().size() == 1U);
-        assert(converted->images().front().payload.pixelFormat == GraphicsImagePixelFormat::Mono12Packed);
+        assert(converted->images().front().payload.pixelFormat == GraphicsImagePixelFormat::Mono12);
         assert(rejection.reason == Rejection::None && rejection.rangeRetained);
     }
 

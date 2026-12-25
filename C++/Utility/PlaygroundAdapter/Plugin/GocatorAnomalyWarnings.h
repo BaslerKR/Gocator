@@ -44,6 +44,7 @@ inline std::string imageReasonText(const GraphicsImageFailure reason)
     case GraphicsImageFailure::StrideBelowMinimum: return "image stride is below the minimum";
     case GraphicsImageFailure::ExtentOverflow: return "image exceeds the frame size limit";
     case GraphicsImageFailure::TruncatedBytes: return "image data is truncated";
+    case GraphicsImageFailure::UnsupportedPacking: return "image samples cannot lie in memory as declared";
     case GraphicsImageFailure::OddWidth: return "image width is odd for its format";
     case GraphicsImageFailure::UnsupportedConversion: return "image conversion is unsupported";
     case GraphicsImageFailure::ExcessBytes: return "image stride is invalid";

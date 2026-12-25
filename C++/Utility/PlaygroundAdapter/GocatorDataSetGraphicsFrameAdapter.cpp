@@ -239,11 +239,11 @@ void applyCapture(GraphicsCaptureInfo& capture, const GoPxLSdk::GoGdpMsg& messag
     case GoGdpPixelFormat::Mono16:
         return GraphicsImagePixelFormat::Mono16;
     case GoGdpPixelFormat::Mono12Packed:
-        return GraphicsImagePixelFormat::Mono12Packed;
+        return GraphicsImagePixelFormat::Mono12;
     case GoGdpPixelFormat::Mono10p:
-        return GraphicsImagePixelFormat::Mono10Packed;
+        return GraphicsImagePixelFormat::Mono10;
     case GoGdpPixelFormat::Mono12p:
-        return GraphicsImagePixelFormat::Mono12Packed;
+        return GraphicsImagePixelFormat::Mono12;
     case GoGdpPixelFormat::BayerGR8:
         return GraphicsImagePixelFormat::BayerGR8;
     case GoGdpPixelFormat::BayerRG8:
@@ -349,15 +349,13 @@ void applyCapture(GraphicsCaptureInfo& capture, const GoPxLSdk::GoGdpMsg& messag
     }
 }
 
-[[nodiscard]] bool wordAlignedSourceFormat(
+/** How the samples of a format lie in memory. The formats of 16-bit monochrome words are Mono16 with fewer bits. */
+[[nodiscard]] GraphicsImagePacking graphicsPacking(
     const GoPxLSdk::GoGdpPixelFormat::FormatType format)
 {
     using GoPxLSdk::GoGdpPixelFormat;
     switch (format)
     {
-    case GoGdpPixelFormat::Mono10:
-    case GoGdpPixelFormat::Mono12:
-    case GoGdpPixelFormat::Mono14:
     case GoGdpPixelFormat::BayerGR10:
     case GoGdpPixelFormat::BayerRG10:
     case GoGdpPixelFormat::BayerGB10:
@@ -366,9 +364,15 @@ void applyCapture(GraphicsCaptureInfo& capture, const GoPxLSdk::GoGdpMsg& messag
     case GoGdpPixelFormat::BayerRG12:
     case GoGdpPixelFormat::BayerGB12:
     case GoGdpPixelFormat::BayerBG12:
-        return true;
+        return GraphicsImagePacking::LowBits;
+    case GoGdpPixelFormat::Mono12Packed:
+    case GoGdpPixelFormat::BayerGR12Packed:
+    case GoGdpPixelFormat::BayerRG12Packed:
+    case GoGdpPixelFormat::BayerGB12Packed:
+    case GoGdpPixelFormat::BayerBG12Packed:
+        return GraphicsImagePacking::PackedPairs;
     default:
-        return false;
+        return GraphicsImagePacking::Packed;
     }
 }
 
@@ -387,7 +391,7 @@ struct ImageLayout
     int bitsPerPixel = 0;
     int sourceFormat = 0;
     std::uint8_t declaredMonoSourceBits = 0;
-    GraphicsImageBitAlignment bitAlignment = GraphicsImageBitAlignment::Packed;
+    GraphicsImagePacking packing = GraphicsImagePacking::Packed;
     std::uint64_t frameSequence = 0;
     const std::uint8_t* data = nullptr;
     std::size_t dataBytes = 0;
@@ -530,6 +534,7 @@ struct AnomalySink
     if (!width || !height) return rawFallback();
 
     const auto pixelFormat = graphicsPixelFormat(image.PixelFormat(), image.ColorFilter());
+    const auto packing = graphicsPacking(image.PixelFormat());
     if (pixelFormat == GraphicsImagePixelFormat::Unknown) {
         note(GraphicsImageFailure::UnsupportedFormat);
         return rawFallback();
@@ -541,7 +546,7 @@ struct AnomalySink
     if (!pixelBytesUsable || image.PixelSize() != static_cast<k32u>(declaredPixelBytes))
         note(GraphicsImageFailure::InvalidStride);
 
-    std::size_t minimumRowBytes = GraphicsImageValidation::minimumRowBytes(pixelFormat, *width);
+    std::size_t minimumRowBytes = GraphicsImageValidation::minimumRowBytes(pixelFormat, packing, *width);
     if (pixelBytesUsable) {
         const double sdkRowBytesExact = static_cast<double>(*width) * pixelBytes;
         if (!std::isfinite(sdkRowBytesExact)
@@ -552,9 +557,6 @@ struct AnomalySink
         minimumRowBytes = (std::max)(minimumRowBytes,
             static_cast<std::size_t>(std::ceil(sdkRowBytesExact)));
     }
-    if (wordAlignedSourceFormat(image.PixelFormat()))
-        minimumRowBytes = (std::max)(minimumRowBytes,
-            static_cast<std::size_t>(*width) * sizeof(std::uint16_t));
     if (minimumRowBytes == 0U) {
         note(GraphicsImageFailure::ExtentOverflow);
         return rawFallback();
@@ -572,7 +574,7 @@ struct AnomalySink
     const std::size_t destinationBytes = stride * static_cast<std::size_t>(*height);
     if (source.backedRows() < static_cast<std::size_t>(*height)) note(GraphicsImageFailure::TruncatedBytes);
     const auto layoutFailure = GraphicsImageValidation::layoutFailure(
-        pixelFormat, *width, *height, static_cast<int>(stride), destinationBytes);
+        pixelFormat, packing, *width, *height, static_cast<int>(stride), destinationBytes);
     if (layoutFailure != GraphicsImageFailure::None) {
         note(layoutFailure);
         return rawFallback();
@@ -585,11 +587,10 @@ struct AnomalySink
     layout.size = destinationBytes;
     layout.minimumRowBytes = minimumRowBytes;
     layout.pixelFormat = pixelFormat;
-    layout.bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(pixelFormat);
+    layout.bitsPerPixel = GraphicsImageValidation::storedBitsPerPixel(pixelFormat, packing);
     layout.sourceFormat = static_cast<int>(image.PixelFormat());
     layout.declaredMonoSourceBits = declaredMonoSourceBits(image.PixelFormat());
-    layout.bitAlignment = wordAlignedSourceFormat(image.PixelFormat())
-        ? GraphicsImageBitAlignment::LeastSignificant : GraphicsImageBitAlignment::Packed;
+    layout.packing = packing;
     layout.frameSequence = sequence;
     layout.data = source.data;
     layout.dataBytes = source.bytes;
@@ -1259,11 +1260,11 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
                 source.bytes = layout.size;
                 source.conversion = GraphicsImageConversion::Copy;
                 source.significantBits = layout.declaredMonoSourceBits;
+                source.packing = layout.packing;
                 const PartName name = partName(true, addedImages);
                 auto image = builder.addImage(name.id, source, name.display, "primary");
                 image->bitsPerPixel = layout.bitsPerPixel;
                 image->sourceFormat = layout.sourceFormat;
-                image->bitAlignment = layout.bitAlignment;
                 image->frameSequence = layout.frameSequence;
                 image.descriptor().registration = GraphicsImageRegistration::Unregistered;
                 applyCapture(image.capture(), *images[index]->message, stamp, sensor);
