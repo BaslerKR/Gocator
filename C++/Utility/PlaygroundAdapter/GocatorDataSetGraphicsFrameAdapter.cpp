@@ -482,6 +482,67 @@ void applyCapture(GraphicsCaptureInfo& capture, const GoPxLSdk::GoGdpMsg& messag
         static_cast<std::uint32_t>(standard), std::nullopt, {}};
 }
 
+/** Byte order belongs to the SDK representation, not the presentation mapping.
+ * GoGdpPixelFormat declares unpacked 16-bit words; a k16u SDK array exposes
+ * native typed words. An opaque byte array on a word format does not establish
+ * byte order (LSB alignment alone is not endian evidence).
+ */
+[[nodiscard]] GraphicsSampleByteOrder gdpImageByteOrder(const GoPxLSdk::GoGdpImage& image)
+{
+    using Gdp = GoPxLSdk::GoGdpPixelFormat;
+    using Order = GraphicsSampleByteOrder;
+    switch (image.PixelFormat()) {
+    case Gdp::Greyscale_16BPP:
+    case Gdp::Mono10: case Gdp::Mono12: case Gdp::Mono14: case Gdp::Mono16:
+    case Gdp::BayerGR10: case Gdp::BayerRG10: case Gdp::BayerGB10: case Gdp::BayerBG10:
+    case Gdp::BayerGR12: case Gdp::BayerRG12: case Gdp::BayerGB12: case Gdp::BayerBG12:
+    case Gdp::BayerGR16: case Gdp::BayerRG16: case Gdp::BayerGB16: case Gdp::BayerBG16:
+    case Gdp::Rgb10: case Gdp::Bgr10: case Gdp::Rgb12: case Gdp::Bgr12:
+    case Gdp::Rgb14: case Gdp::Bgr14: case Gdp::Rgb16: case Gdp::Bgr16:
+    case Gdp::Rgba10: case Gdp::Bgra10: case Gdp::Rgba12: case Gdp::Bgra12:
+    case Gdp::Rgba14: case Gdp::Bgra14: case Gdp::Rgba16: case Gdp::Bgra16:
+        return image.Pixels() != kNULL && kArray2_ItemType(image.Pixels()) == kTypeOf(k16u)
+            ? nativeArrayOrder() : Order::Unspecified;
+    case Gdp::Greyscale_8BPP: case Gdp::CFA_8BPP: case Gdp::BGRX_8BPC: case Gdp::BGR_8BPC:
+    case Gdp::Mono8:
+    case Gdp::BayerGR8: case Gdp::BayerRG8: case Gdp::BayerGB8: case Gdp::BayerBG8:
+    case Gdp::Rgb8: case Gdp::Bgr8: case Gdp::Rgba8: case Gdp::Bgra8:
+    case Gdp::Yuv411: case Gdp::Yuv422: case Gdp::Yuv444: case Gdp::Yuv422_8:
+    case Gdp::YCbCr8_CbYCr: case Gdp::YCbCr422_8: case Gdp::YCbCr411_8_CbYYCrYY:
+    case Gdp::YCbCr601_8_CbYCr: case Gdp::YCbCr601_422_8: case Gdp::YCbCr601_411_8_CbYYCrYY:
+    case Gdp::YCbCr709_8_CbYCr: case Gdp::YCbCr709_422_8: case Gdp::YCbCr709_411_8_CbYYCrYY:
+    case Gdp::YCbCr422_8_CbYCrY: case Gdp::YCbCr601_422_8_CbYCrY: case Gdp::YCbCr709_422_8_CbYCrY:
+    case Gdp::YCbCr411_8: case Gdp::YCbCr8:
+        return Order::NotApplicable;
+    default:
+        return Order::Unspecified;
+    }
+}
+
+[[nodiscard]] GraphicsSampleComponentLayout originalImageLayout(
+    const GoPxLSdk::GoGdpImage& image, const SourceBytes& bytes)
+{
+    GraphicsSampleComponentLayout source;
+    source.format = reportedImageFormat(image.PixelFormat());
+    source.standardLayoutFormat = legacyStandardImageLayout(image.PixelFormat(), image.ColorFilter());
+    source.source.containerId = image.DataSetId();
+    source.source.componentId = image.GdpId();
+    source.source.componentType = static_cast<std::uint64_t>(image.Type());
+    auto physical = originalArrayPart(bytes, false, gdpImageByteOrder(image));
+    physical.source.reportedWidth = image.Width();
+    physical.source.reportedHeight = image.Height();
+    // Pixels() is an SDK raster, possibly containing several elements per
+    // logical pixel. Use the reported image extent only for complete rows.
+    if (image.Width() && image.Height() && bytes.backedRows() == image.Height()) {
+        physical.extent = GraphicsSampleExtent{image.Width(), image.Height()};
+        source.extent = physical.extent;
+    }
+    // Keep reported packed order unspecified unless the SDK contract establishes it.
+    physical.bitOrder = GraphicsSampleBitOrder::Unspecified;
+    source.parts.push_back(physical);
+    return source;
+}
+
 [[nodiscard]] std::uint8_t declaredMonoSourceBits(
     const GoPxLSdk::GoGdpPixelFormat::FormatType format)
 {
@@ -548,6 +609,7 @@ struct ImageLayout
     std::uint32_t reportedHeight = 0;
     std::uint64_t reportedFormat = 0;
     bool rawOnly = false;
+    GraphicsSampleComponentLayout originalLayout;
 };
 
 using RangeReason = GocatorRangeRejection::Reason;
@@ -647,6 +709,9 @@ struct AnomalySink
     const GoPxLSdk::GoGdpImage& image, const StampInfo& stamp, const AnomalySink& sink)
 {
     const SourceBytes source = sourceOf2D(image.Pixels());
+    auto original = source.valid() ? originalImageLayout(image, source) : GraphicsSampleComponentLayout{};
+    const bool exactOriginalAlias = original.extent
+        && graphicsSourceCanAliasImage(original, 0U, source.bytes);
     const std::uint64_t sequence = stamp.valid ? stamp.frameIndex : image.DataSetId();
     GraphicsImageFailure reasons[8]{};
     std::size_t reasonCount = 0;
@@ -658,6 +723,7 @@ struct AnomalySink
             layout->reportedWidth = image.Width();
             layout->reportedHeight = image.Height();
             layout->reportedFormat = static_cast<std::uint64_t>(image.PixelFormat());
+            layout->originalLayout = std::move(original);
         }
         for (std::size_t index = 0; index < reasonCount; ++index) {
             sink.image(layout ? evidenceFromLayout(*layout, reasons[index])
@@ -683,7 +749,7 @@ struct AnomalySink
     const auto pixelFormat = graphicsPixelFormat(image.PixelFormat(), image.ColorFilter());
     const auto packing = graphicsPacking(image.PixelFormat());
     if (pixelFormat == GraphicsImagePixelFormat::Unknown) {
-        note(GraphicsImageFailure::UnsupportedFormat);
+        if (!exactOriginalAlias) note(GraphicsImageFailure::UnsupportedFormat);
         return rawFallback();
     }
     const double pixelBytes = GoPxLSdk::GoGdpPixelFormat::PixelBytes(image.PixelFormat());
@@ -1365,33 +1431,8 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         const auto& image = static_cast<const GoPxLSdk::GoGdpImage&>(*part->message);
         const auto bytes = sourceOf2D(image.Pixels());
         if (!bytes.valid()) continue;
-        GraphicsSampleComponentLayout source;
+        const auto& source = part->layout.originalLayout;
         const auto code = static_cast<std::uint32_t>(image.PixelFormat());
-        const auto typedFormat = graphicsPixelFormat(image.PixelFormat(), image.ColorFilter());
-        source.format = reportedImageFormat(image.PixelFormat());
-        source.standardLayoutFormat = legacyStandardImageLayout(image.PixelFormat(), image.ColorFilter());
-        source.source.containerId = image.DataSetId();
-        source.source.componentId = image.GdpId();
-        source.source.componentType = static_cast<std::uint64_t>(image.Type());
-        auto physical = originalArrayPart(bytes, false, GraphicsSampleByteOrder::Unspecified);
-        physical.source.reportedWidth = image.Width();
-        physical.source.reportedHeight = image.Height();
-        // Pixels() is an SDK byte raster, possibly containing several bytes per
-        // logical pixel. Use the reported image extent only for complete rows.
-        if (image.Width() && image.Height() && bytes.backedRows() == image.Height()) {
-            physical.extent = GraphicsSampleExtent{image.Width(), image.Height()};
-            source.extent = physical.extent;
-        }
-        const auto& info = graphicsImagePixelFormatInfo(typedFormat);
-        if (info.componentBits <= 8U)
-            physical.byteOrder = GraphicsSampleByteOrder::NotApplicable;
-        else if (bytes.itemSize >= sizeof(k16u)
-            && (part->layout.packing == GraphicsImagePacking::LowBits || info.componentBits == 16U))
-            physical.byteOrder = nativeArrayOrder();
-        // Keep the reported packed order unspecified unless the SDK contract
-        // establishes it; the standard PFNC identity defines the low-bit sequence.
-        physical.bitOrder = GraphicsSampleBitOrder::Unspecified;
-        source.parts.push_back(physical);
         part->sourceId = "gdp-original-" + std::to_string(part->index);
         part->alias = source.extent
             && graphicsSourceCanAliasImage(source, 0U, bytes.bytes)

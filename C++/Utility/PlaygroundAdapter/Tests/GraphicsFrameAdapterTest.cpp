@@ -329,6 +329,21 @@ public:
             pixels.size() * sizeof(k16u));
     }
 
+    static void setWordImageBuffer(GoPxLSdk::GoGdpImage& message,
+                                   k32u width, k32u height,
+                                   GoPxLSdk::GoGdpPixelFormat::FormatType format,
+                                   k32u pixelSize, k32u rowWords,
+                                   const std::vector<k16u>& words)
+    {
+        assert(words.size() == std::size_t(height) * rowWords);
+        message.width = width;
+        message.height = height;
+        message.pixelSize = pixelSize;
+        message.pixelFormat = format;
+        kArray2_Construct(message.pixels.Ref(), kTypeOf(k16u), height, rowWords, kNULL);
+        std::memcpy(kArray2_DataT(message.pixels.Get(), k16u), words.data(), words.size() * sizeof(k16u));
+    }
+
     static void setColorFilter(GoPxLSdk::GoGdpImage& message, kCfa filter)
     {
         message.colorFilter = filter;
@@ -703,6 +718,63 @@ static void verifySourceLayout()
         assert(!original.layout.standardLayoutFormat);
         assert(std::memcmp(original.partBytes.front().data(), bytes.data(), bytes.size()) == 0);
         assert(storage.requestedBytes == bytes.size() && storage.usedBytes == bytes.size());
+    }
+    // Color word formats previously lacked a legacy presentation mapping,
+    // but the original SDK word type provides native endian evidence.
+    struct ColorWordFixture { Gdp::FormatType format; Format expected; };
+    const ColorWordFixture colorWords[] = {
+        {Gdp::Rgb10, Format::RGB10}, {Gdp::Bgr10, Format::BGR10},
+        {Gdp::Rgb12, Format::RGB12}, {Gdp::Bgr12, Format::BGR12},
+    };
+    const std::vector<k16u> words{11, 22, 33, 44, 55, 66, 0xa5a5,
+                                 77, 88, 99, 111, 222, 333, 0x5a5a};
+    constexpr std::size_t stride = 7U * sizeof(k16u);
+    const auto originalByteCount = words.size() * sizeof(k16u);
+    const k16u one = 1U;
+    const auto nativeOrder = *reinterpret_cast<const k8u*>(&one) == 1U
+        ? GraphicsSampleByteOrder::LittleEndian : GraphicsSampleByteOrder::BigEndian;
+    for (const auto& fixture : colorWords) {
+        for (const bool typedWords : {true, false}) {
+            TrackedContextSource storage;
+            GoPxLSdk::GoDataSet set;
+            auto image = std::make_shared<GoPxLSdk::GoGdpImage>();
+            if (typedWords) {
+                GoGdpMsgTests::setWordImageBuffer(*image, 2, 2, fixture.format, 6U, 7U, words);
+            } else {
+                // Same ordinary image extent and readable bytes, but an opaque
+                // byte array does not establish the byte order of its words.
+                std::vector<k8u> bytes(originalByteCount);
+                std::memcpy(bytes.data(), words.data(), bytes.size());
+                GoGdpMsgTests::setImageBuffer(*image, 2, 2, fixture.format, 6U, stride, bytes);
+            }
+            set.Add(image);
+            const auto converted = convertAll(adapter, set, storage);
+            assert(converted.frame && converted.frame->sourceComponents().size() == 1U);
+            const auto& frame = *converted.frame;
+            const auto& original = frame.sourceComponents().front().payload;
+            assert(original.layout.format && original.layout.format->authority == GraphicsFormatAuthority::Pfnc);
+            assert(original.layout.format->code == static_cast<std::uint32_t>(fixture.format));
+            const auto& part = original.layout.parts.front();
+            assert(part.extent && part.extent->width == 2U && part.extent->height == 2U);
+            assert(part.raster && part.raster->rowStrideBits == stride * 8U);
+            assert(part.byteOrder == (typedWords ? nativeOrder : GraphicsSampleByteOrder::Unspecified));
+            assert(original.partBytes.front().size() == originalByteCount);
+            // Includes both original inter-row/end-of-row padding words.
+            assert(std::memcmp(original.partBytes.front().data(), words.data(), originalByteCount) == 0);
+            assert(storage.requestedBytes == originalByteCount && storage.usedBytes == originalByteCount);
+            const bool exact = typedWords && nativeOrder == GraphicsSampleByteOrder::LittleEndian;
+            if (exact) {
+                assert(frame.images().size() == 1U);
+                const auto& view = frame.images().front();
+                assert(view.payload.pixelFormat == fixture.expected && view.payload.packing == GraphicsImagePacking::LowBits);
+                assert(view.payload.stride == stride);
+                assert(view.payload.data() == original.partBytes.front().data());
+                assert(view.descriptor.sampleAliases.size() == 1U && view.descriptor.derivedFromSources.empty());
+                assert(converted.anomalies.imageCount == 0U);
+            } else {
+                assert(frame.images().empty());
+            }
+        }
     }
     // Range calibration changes the samples; retain both native arrays and one
     // explicit ancestry relation to the separately allocated Float32 range.
