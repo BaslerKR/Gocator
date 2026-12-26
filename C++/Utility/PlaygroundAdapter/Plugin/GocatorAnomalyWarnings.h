@@ -66,7 +66,8 @@ inline std::vector<std::string> anomalyWarnings(const GocatorFrameAnomalies& ano
         text += " " + reason;
         if (evidence.width != 0U || evidence.height != 0U)
             text += " (" + std::to_string(evidence.width) + "x" + std::to_string(evidence.height) + ")";
-        text += evidence.frameRetained ? "; fitted and published." : "; not published.";
+        text += evidence.rangeRetained ? "; frame published with range data."
+            : evidence.frameRetained ? "; frame published without typed range data." : "; not published.";
         return text;
     };
     const auto imageText = [](const GocatorImageRejection& evidence) {
@@ -75,7 +76,8 @@ inline std::vector<std::string> anomalyWarnings(const GocatorFrameAnomalies& ano
         std::string text = "Gocator image: " + reason;
         if (evidence.width != 0U || evidence.height != 0U)
             text += " (" + std::to_string(evidence.width) + "x" + std::to_string(evidence.height) + ")";
-        text += evidence.imageRetained ? "; fitted and published." : "; not published.";
+        text += evidence.imageRetained ? "; frame published with image data."
+            : evidence.frameRetained ? "; frame published without typed image data." : "; not published.";
         return text;
     };
 
