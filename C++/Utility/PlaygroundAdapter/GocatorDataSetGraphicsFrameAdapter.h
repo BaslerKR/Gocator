@@ -4,10 +4,10 @@
  * @file GocatorDataSetGraphicsFrameAdapter.h
  * @brief LMI Gocator GDP dataset adapter for neutral GraphicsFrame data.
  *
- * One dataset becomes one frame: up to eight images and eight ranges, each fitted into a
- * valid layout as origin/main converted them. Bad parts are reported as anomalies, never
- * dropped for a validation reason; only a part without any bytes is absent. Samples are
- * written into the caller's builder exactly once.
+ * One dataset becomes one frame with original SDK sample components and up to eight
+ * interpreted images and ranges of each kind. Exact typed views alias original bytes;
+ * converted samples retain explicit provenance. Unsupported interpretations keep their
+ * original data without misleading image labels. Samples use the caller's frame builder.
  */
 
 #include "GocatorTypes.h"
@@ -58,6 +58,7 @@ struct GocatorImageRejection {
     std::uint64_t readableBytes = 0;
     std::uint64_t requiredBytes = 0;
     bool imageRetained = false;
+    bool frameRetained = false;
 };
 
 /**
@@ -115,12 +116,20 @@ public:
         bool hasParts = false;
         /** The builder refused the samples (no memory); publish() returns the error. */
         bool storageFailed = false;
+        std::optional<GocatorRangeRejection> storageRange;
+        std::optional<GocatorImageRejection> storageImage;
     };
+
+    /** Complete diagnostics from the actual immutable publish result, including
+     * allocation failures deferred by source-only and exact-view frames. */
+    static void finishFrame(const Conversion& conversion, const GraphicsFrame* published,
+        GraphicsFrameError error, GocatorFrameAnomalies* anomalies,
+        GocatorFrameCaptureFacts* facts = nullptr) noexcept;
 
     /**
      * Fits every image and range part of @p dataSet into @p builder and writes the samples.
      * Anomalies and capture facts are cleared first, then filled from this dataset. The caller
-     * publishes the builder and delivers the result, also when it is an error. Every resource
+     * publishes the builder, calls finishFrame() and delivers the result, also when it is an error. Every resource
      * gets its capture information: @p sensor, the exposure time of its message, and the
      * timestamp and encoder value of the stamp.
      */

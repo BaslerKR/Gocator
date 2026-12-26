@@ -507,13 +507,18 @@ private:
             GocatorFrameAnomalies anomalies;
             const auto conversion =
                 m_adapter.fillFrame(dataSet, builder, &anomalies, nullptr, m_sensorIdentity);
-            for (const std::string& text : gocator_warnings::anomalyWarnings(anomalies))
-                log(LogLevel::Warning, text);
             if (!conversion.hasParts) {
+                for (const std::string& text : gocator_warnings::anomalyWarnings(anomalies))
+                    log(LogLevel::Warning, text);
                 frameFailed(emptyDatasetReason(anomalies));
                 return;
             }
-            deliver(builder.publish());
+            auto published = builder.publish();
+            m_adapter.finishFrame(conversion, published ? &published.value() : nullptr,
+                published ? GraphicsFrameError::None : published.error(), &anomalies);
+            for (const std::string& text : gocator_warnings::anomalyWarnings(anomalies))
+                log(LogLevel::Warning, text);
+            deliver(std::move(published));
         } catch (const std::exception& e) {
             frameFailed(std::string("The Gocator dataset could not be converted: ") + e.what());
         } catch (...) {
