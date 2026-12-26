@@ -16,6 +16,7 @@ Gocator is a C++17 acquisition and configuration facade for LMI Gocator sensors 
 
 - CMake 3.20 or newer for the core (CMake 3.24 or newer for the Plugin SDK) and a C++17 compiler.
 - A GoPxL SDK whose headers and libraries match the target operating system, architecture, compiler, and build configuration.
+- An OpenMP-capable C++ toolchain and its runtime for the optional GraphicsFrame adapter and the device plugin, independent of test selection. On macOS with Apple Clang, install a compatible libomp and provide its prefix through `OpenMP_ROOT` if CMake cannot locate it. The SDK does not supply that runtime.
 - The installed Playground Plugin SDK when the Playground device plugin is built; SDK 1.0 ships source and neither its support code nor the plugin needs Qt. The optional module tests use Qt 6 Test and Network.
 
 The repository-local SDK layout is documented in [GoPxL-SDK/README.md](GoPxL-SDK/README.md). Set `GOPXL_SDK_DIR` to another compatible SDK root when necessary. Automatic selection supports only the architectures represented by the bundled directories and resolves Debug separately under multi-config generators. `GOPXL_PLATFORM_DIR` overrides the automatic directory for every configuration; the caller is then responsible for supplying a configuration-compatible SDK directory.
