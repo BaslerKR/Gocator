@@ -14,9 +14,10 @@ Gocator is a C++17 acquisition and configuration facade for LMI Gocator sensors 
 
 ## Requirements
 
-- CMake 3.20 or newer and a C++17 compiler.
+- CMake 3.20 or newer for the core (CMake 3.24 or newer for the Plugin SDK) and a C++17 compiler.
 - A GoPxL SDK whose headers and libraries match the target operating system, architecture, compiler, and build configuration.
-- The installed Playground Plugin SDK and a Qt 6.12.0 kit when the Playground device plugin is built. Plugin code includes no Qt header; Qt is needed only to build the SDK runtime part and the tests.
+- An OpenMP-capable C++ toolchain and its runtime for the optional GraphicsFrame adapter and the device plugin, independent of test selection. On macOS with Apple Clang, install a compatible libomp and provide its prefix through `OpenMP_ROOT` if CMake cannot locate it. The SDK does not supply that runtime.
+- The installed Playground Plugin SDK when the Playground device plugin is built; SDK 1.0 ships source and neither its support code nor the plugin needs Qt. The optional module tests use Qt 6 Test and Network.
 
 The repository-local SDK layout is documented in [GoPxL-SDK/README.md](GoPxL-SDK/README.md). Set `GOPXL_SDK_DIR` to another compatible SDK root when necessary. Automatic selection supports only the architectures represented by the bundled directories and resolves Debug separately under multi-config generators. `GOPXL_PLATFORM_DIR` overrides the automatic directory for every configuration; the caller is then responsible for supplying a configuration-compatible SDK directory.
 
@@ -33,7 +34,7 @@ Configuring the core never searches for or links Qt. There is no widget target: 
 
 The optional Playground adapter is disabled by default. Enable `GOCATOR_BUILD_PLAYGROUND_ADAPTER` only when the neutral GraphicsEngine contract target is available (the installed Plugin SDK provides it). Consumers that want owned frames link `Gocator::PlaygroundAdapter` and call `GocatorDataSetGraphicsFrameAdapter::fillFrame()` on a `GraphicsFrameBuilder`; GDP conversion stays there.
 
-The Playground device plugin is built against the installed Plugin SDK v1 with one `playground_add_device_plugin()` call in `C++/CMakeLists.txt`. Enable `GOCATOR_BUILD_PLAYGROUND_PLUGIN` (which enables the adapter) and point `CMAKE_PREFIX_PATH` at the installed SDK and Qt. The plugin sources include only `<Playground/DevicePlugin.h>`, the neutral GraphicsEngine headers and vendor headers; the SDK owns the device thread, Single, busy refusal, lifetimes and log limits.
+The Playground device plugin is built against the installed Plugin SDK v1 with one `playground_add_device_plugin()` call in `C++/CMakeLists.txt`. Enable `GOCATOR_BUILD_PLAYGROUND_PLUGIN` (which enables the adapter) and point `CMAKE_PREFIX_PATH` at the installed SDK. The plugin sources include only `<Playground/DevicePlugin.h>`, the neutral GraphicsEngine headers and vendor headers; the Playground worker runtime owns the device thread, Single, busy refusal, lifetimes and log limits.
 
 ## Acquisition Contract
 
@@ -131,14 +132,23 @@ discovery cannot reach it):
 ## Installed consumer SDK plugin build
 
 Build the plugin project using this repository alone, an installed Plugin
-SDK, the matching Qt kit and its (bundled) vendor SDK. No Playground checkout
-or consumer source tree is needed; every test in the repository runs in this
-configuration.
+SDK and its (bundled) vendor SDK. No Playground checkout, consumer source tree
+or Qt is needed to build the package. Use a Qt 6 test kit for the optional
+module tests.
+
+Package only (no Qt required):
 
 ```sh
-cmake -S C++ -B build/plugin -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=<PluginSDK>;<Qt-prefix>" -DGOCATOR_BUILD_PLAYGROUND_PLUGIN=ON -DGOCATOR_BUILD_TESTS=ON
-cmake --build build/plugin --parallel 4
-QT_QPA_PLATFORM=offscreen ctest --test-dir build/plugin --output-on-failure
+cmake -S C++ -B build/plugin -DCMAKE_BUILD_TYPE=Release -DCMAKE_CONFIGURATION_TYPES=Release "-DCMAKE_PREFIX_PATH=<PluginSDK>" -DGOCATOR_BUILD_PLAYGROUND_PLUGIN=ON -DGOCATOR_BUILD_TESTS=OFF
+cmake --build build/plugin --config Release --parallel 4
+```
+
+Independent module tests with a Qt kit:
+
+```sh
+cmake -S C++ -B build/plugin-tests -DCMAKE_BUILD_TYPE=Release -DCMAKE_CONFIGURATION_TYPES=Release "-DCMAKE_PREFIX_PATH=<PluginSDK>;<Qt-prefix>" -DGOCATOR_BUILD_PLAYGROUND_PLUGIN=ON -DGOCATOR_BUILD_TESTS=ON
+cmake --build build/plugin-tests --config Release --parallel 4
+QT_QPA_PLATFORM=offscreen ctest --test-dir build/plugin-tests -C Release --output-on-failure
 ```
 
 Supply the existing vendor SDK options when it is not in the documented default
@@ -150,6 +160,6 @@ Release vendor libraries. Use a fresh build directory or explicitly update
 `PlaygroundPluginSDK_DIR` when selecting another SDK. This Release software
 gate does not establish physical-device, Debug or cross-platform acceptance.
 Set `CMAKE_BUILD_TYPE=Release` for a single-configuration generator. The staged
-package links no Qt Widgets, `Playground::UI` (DesignSystem) library or OpenGL; check
+package links no Qt, `Playground::UI` (DesignSystem) library or OpenGL; check
 its binaries with `otool -L` on macOS, `readelf -d` on Linux or `dumpbin` on
 Windows.
